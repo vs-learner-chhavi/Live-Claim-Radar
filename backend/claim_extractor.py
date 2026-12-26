@@ -286,8 +286,8 @@ class ClaimExtractor:
     """
 
     def __init__(self, *, use_nlp: bool = True, use_semantic: bool = True,
-                 similarity_threshold: float = 0.83, max_history: int = 500) -> None:
-        if not 0.0 <= similarity_threshold <= 1.0:
+                 similarity_threshold: float | None = None, max_history: int = 500) -> None:
+        if similarity_threshold is not None and not 0.0 <= similarity_threshold <= 1.0:
             raise ValueError("similarity_threshold must be between 0 and 1")
         if max_history < 1:
             raise ValueError("max_history must be positive")
@@ -318,7 +318,9 @@ class ClaimExtractor:
             missing = [item for item in [candidate, *possible] if item.vector is None]
             for item, vector in zip(missing, model.embed([item.text for item in missing]), strict=True):
                 item.vector = vector
-            return any(cosine(candidate.vector, seen.vector) >= self.similarity_threshold
+            threshold = (self.similarity_threshold if self.similarity_threshold is not None
+                         else getattr(model, "default_threshold", 0.83))
+            return any(cosine(candidate.vector, seen.vector) >= threshold
                        for seen in possible)
         except Exception as exc:
             # Fail open: repeat a search rather than drop an uncertain claim.

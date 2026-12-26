@@ -1,7 +1,25 @@
 # Member 4: local claim intelligence
 
 Run these from the repository root (use the same virtual environment as the
-backend; Python 3.12 was used for testing):
+backend; Python 3.12 was used for testing).
+
+## Setup on Intel Mac (x86_64)
+
+The requirements skip FastEmbed on Intel macOS because recent ONNX Runtime
+wheels require newer macOS versions. Use spaCy's medium English model for both
+dependency parsing and semantic word-vector pooling:
+
+```bash
+python -m pip install -r backend/requirements-claims.txt
+python -m spacy download en_core_web_md
+python -m backend.claim_nlp
+python -m unittest discover -s tests -v
+```
+
+No FastEmbed or ONNX Runtime install is required. If both model types are
+available, set `CLAIM_EMBEDDING_BACKEND=spacy` to explicitly select this path.
+
+## Setup on other supported systems
 
 ```bash
 python -m pip install -r backend/requirements-claims.txt
@@ -11,9 +29,9 @@ python -m backend.claim_nlp
 python -m unittest discover -s tests -v
 ```
 
-The download step is a one-time setup (internet access, no API key). The
-embedding model is Sentence Transformers all-MiniLM-L6-v2, using FastEmbed's
-CPU ONNX runtime instead of PyTorch. The downloaded cache defaults to
+The download step is a one-time setup (internet access, no API key). On
+supported systems the embedding model is Sentence Transformers all-MiniLM-L6-v2
+using FastEmbed's CPU ONNX runtime instead of PyTorch. The downloaded cache defaults to
 `~/.cache/live-claim-radar`; override it with `CLAIM_MODEL_CACHE` if needed.
 Do not commit the model files or your virtual environment.
 
@@ -35,7 +53,7 @@ search query. The pipeline keeps the same four event types and verdict fields.
 The upgraded extractor uses spaCy POS/dependency parsing to identify factual
 statement candidates and split clearly independent clauses. The semantic
 duplicate detector uses cosine similarity on sentence embeddings (default
-threshold 0.83) *only* after conservative checks for matching quantities, names,
+threshold 0.83 for MiniLM or 0.80 for the pooled spaCy vectors) *only* after conservative checks for matching quantities, names,
 topics, direction, polarity, tense and other qualifiers. Exact/lexical matches
 are checked before inference; history is limited to the last 500 accepted
 claims per session. No user transcript is sent to an extra service by these
@@ -50,5 +68,5 @@ The local parser and guards are English-first heuristics, not a perfect
 fact/entailment classifier. They may miss implicit facts, shared-subject clauses,
 complex conditional speech, and paraphrases with different entities or units.
 The threshold is a starting heuristic checked on fixture cases, not calibrated
-on a large labeled dataset. The tests use real local NLP models but simulated
+on a large labeled dataset. Both MiniLM and spaCy medium configurations pass the 40 tests in our Linux test environment; the Intel Mac installation needs local verification. The tests use real local NLP models but simulated
 You.com responses; a live audio-to-API integration test is still needed.

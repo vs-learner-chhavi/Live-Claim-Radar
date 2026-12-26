@@ -1,7 +1,8 @@
 """Optional local NLP models for claim extraction; no inference API or keys.
 
-Install backend/requirements-claims.txt, download en_core_web_sm, then run
-python -m backend.claim_nlp --download once. Models are shared by all sessions.
+Install backend/requirements-claims.txt. On Intel macOS, download en_core_web_md.
+Else download en_core_web_sm and run python -m backend.claim_nlp --download.
+Models are shared by all sessions.
 At runtime only local files are used; missing models degrade gracefully.
 """
 from __future__ import annotations
@@ -15,20 +16,37 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 SPACY_MODEL = "en_core_web_sm"
+SPACY_VECTOR_MODEL = "en_core_web_md"
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 CACHE_DIR = Path(os.environ.get("CLAIM_MODEL_CACHE", Path.home() / ".cache" / "live-claim-radar"))
 SUBJECTS = {"nsubj", "nsubjpass", "csubj", "csubjpass"}
 NAME_LABELS = {"PERSON", "NORP", "FAC", "ORG", "GPE", "LOC", "PRODUCT", "EVENT", "WORK_OF_ART", "LAW", "LANGUAGE"}
 
 
-@lru_cache(maxsize=1)
-def get_nlp():
+@lru_cache(maxsize=2)
+def _load_spacy(model: str):
     try:
         import spacy
-        return spacy.load(SPACY_MODEL)
+        return spacy.load(model)
     except (ImportError, OSError, ValueError):
-        log.info("spaCy model unavailable; using rule-based claim extraction.")
         return None
+
+
+def _prefer_spacy_vectors() -> bool:
+    return os.environ.get("CLAIM_EMBEDDING_BACKEND", "auto").lower() == "spacy"
+
+
+@lru_cache(maxsize=1)
+def get_nlp():
+    # The medium model also contains a full parser and can replace the small
+    # parser on platforms where ONNX Runtime wheels are unavailable.
+    order = (SPACY_VECTOR_MODEL, SPACY_MODEL) if _prefer_spacy_vectors() else (SPACY_MODEL, SPACY_VECTOR_MODEL)
+    for model in order:
+        nlp = _load_spacy(model)
+        if nlp is not None:
+            return nlp
+    log.info("spaCy model unavailable; using rule-based claim extraction.")
+    return None
 
 
 def _new_embedder(download: bool):
@@ -39,13 +57,34 @@ def _new_embedder(download: bool):
     )
 
 
+class SpacyVectorEmbedder:
+    """Portable CPU alternative using pretrained word vectors pooled per claim.
+
+    Not a transformer. The stricter fact-signature guard still runs first.
+    """
+    name = SPACY_VECTOR_MODEL
+    default_threshold = 0.80
+
+    def __init__(self, nlp):
+        self.nlp = nlp
+
+    def embed(self, texts):
+        for text in texts:
+            yield self.nlp.make_doc(text).vector
+
+
 @lru_cache(maxsize=1)
 def get_embedder():
-    try:
-        return _new_embedder(download=False)
-    except Exception as exc:
-        log.info("Local semantic model unavailable (%s); using guarded lexical deduplication.", type(exc).__name__)
-        return None
+    if not _prefer_spacy_vectors():
+        try:
+            return _new_embedder(download=False)
+        except Exception as exc:
+            log.info("Local MiniLM unavailable (%s); trying spaCy medium vectors.", type(exc).__name__)
+    nlp = _load_spacy(SPACY_VECTOR_MODEL)
+    if nlp is not None and nlp.vocab.vectors_length:
+        return SpacyVectorEmbedder(nlp)
+    log.info("Local semantic model unavailable; using guarded lexical deduplication.")
+    return None
 
 
 def cosine(a, b) -> float:
@@ -141,20 +180,29 @@ def named_entities(doc) -> tuple[str, ...]:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--download", action="store_true", help="Download embedding model to local model cache")
+    parser.add_argument("--download", action="store_true", help="Download MiniLM when FastEmbed is installed")
     args = parser.parse_args()
-    if args.download:
-        model = _new_embedder(download=True)
-        vector = next(iter(model.embed(["Model setup check."])))
-        print(f"Semantic model ready ({len(vector)} dimensions); cache: {CACHE_DIR}")
+    if args.download and not _prefer_spacy_vectors():
+        try:
+            model = _new_embedder(download=True)
+            vector = next(iter(model.embed(["Model setup check."])))
+            print(f"MiniLM ready ({len(vector)} dimensions); cache: {CACHE_DIR}")
+        except ImportError:
+            print("FastEmbed not installed; using spaCy medium if available.")
+        except Exception as exc:
+            print(f"MiniLM download unavailable ({type(exc).__name__}); trying local spaCy medium.")
     nlp = get_nlp()
     if nlp is None:
-        print("spaCy not ready: install requirements and run python -m spacy download en_core_web_sm")
+        print("spaCy not ready: install requirements and run python -m spacy download en_core_web_md")
     else:
-        print(f"spaCy ready: {SPACY_MODEL}")
-    if not args.download:
-        print("Semantic model ready" if get_embedder() is not None else "Semantic model unavailable (run with --download)")
-    if nlp is None or (not args.download and get_embedder() is None):
+        print(f"spaCy ready: {nlp.meta.get('lang', 'en')}_{nlp.meta.get('name', 'model')}")
+    embedder = get_embedder()
+    if embedder is not None:
+        provider = SPACY_VECTOR_MODEL if isinstance(embedder, SpacyVectorEmbedder) else EMBED_MODEL
+        print(f"Semantic model ready: {provider}")
+    else:
+        print("Semantic model unavailable: download MiniLM with --download or install en_core_web_md.")
+    if nlp is None or embedder is None:
         raise SystemExit(1)
 
 
