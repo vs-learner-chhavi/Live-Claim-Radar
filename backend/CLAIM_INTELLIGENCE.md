@@ -191,3 +191,21 @@ exercise the actual API-client code, caching, formatting, REST and WebSocket
 routes with controlled HTTP and Deepgram fixtures. No actual API request
 has been made during these tests. The team must still run a live
 smoke test with its own keys and finish browser/frontend integration.
+
+### Real audio smoke test without the frontend (macOS)
+
+With the backend running, execute the following in a second activated
+terminal at the repository root:
+
+```bash
+python backend/live_smoke.py
+```
+
+It uses macOS say/afconvert to create a short original spoken claim, sends
+the WAV to the real /ws/transcribe endpoint, and displays the finalized
+transcript, extracted claim, quick verdict and any automatically triggered
+research result. The server's own .env supplies the keys. This consumes
+real Deepgram and You.com credits; run once per smoke test. It has no
+frontend dependency. Optionally use --wav for an existing 16 kHz mono PCM
+WAV or --claim to speak a different short sentence. The client tests use
+a fake local WebSocket, not the real APIs.
