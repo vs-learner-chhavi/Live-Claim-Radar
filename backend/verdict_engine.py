@@ -215,8 +215,10 @@ def _collect(result: dict, researched: bool) -> tuple[list[dict], list[dict], st
         structured = _dict(content)
         answer_text = _text(content) or _text(structured.get("summary"))
         explicit = structured.get("verdict") or research.get("verdict")
-        if "output" in research:
-            # Native Research result: output.sources is the provided source list.
+        if "output" in research or research.get("sources_origin") == "research_api":
+            # Native API source references (or the teammate's lossless formatted
+            # version). These support a provisional model assessment, not proof
+            # that each source independently entails the claim.
             citations = _list(output.get("sources")) or _list(research.get("sources")) or _list(research.get("citations"))
             search_items = []
         else:
@@ -232,8 +234,22 @@ def _collect(result: dict, researched: bool) -> tuple[list[dict], list[dict], st
         errors = _dict(result.get("errors"))
         answer_text = _text(quick.get("text")) if not errors.get("answer") else ""
         explicit = (quick.get("verdict") or result.get("verdict")) if not errors.get("answer") else None
-        citations = _list(quick.get("citations")) if not errors.get("answer") else []
-        search_items = _list(quick.get("web_results")) + _list(result.get("search_evidence"))
+        returned_citations = _list(quick.get("citations"))
+        if "answer_api_citations" in quick:
+            # The actual adapter preserves the native citations separately, and
+            # populates citations with Search fallback if there are none.
+            native = _list(quick.get("answer_api_citations"))
+        elif quick.get("citations_source") in {"search_fallback", "none"}:
+            native = []
+        else:
+            native = returned_citations
+        citations = [item for item in native
+                     if _dict(item).get("citation_type") != "search_fallback"] if not errors.get("answer") else []
+        fallback = [item for item in returned_citations
+                    if (_dict(item).get("citation_type") == "search_fallback"
+                        or quick.get("citations_source") == "search_fallback"
+                        or ("answer_api_citations" in quick and not native))]
+        search_items = (_list(quick.get("web_results")) + _list(result.get("search_evidence")) + fallback)
         # Search snippets/highlights are retrieved text, not assessed stances.
         assessments = _list(result.get("evidence")) + _list(quick.get("evidence"))
     else:

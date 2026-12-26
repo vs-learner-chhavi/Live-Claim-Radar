@@ -134,23 +134,15 @@ seconds, preserves the original ISO timestamp as `timestamp_iso`, and includes
 `speaker` and `end_timestamp` in claim/results. CPU-bound extraction runs in
 a worker thread and each session's duplicate history is protected by a lock.
 
-When Member 2's API functions are ready, the server can attach the bridge:
-
-```python
-from backend import transcription
-from backend.claim_integration import install_transcription_hook, warmup_claim_models
-from backend.fact_checker import check_claim, deep_research
-
-# Use the SAME transcription module whose router your app mounts.
-install_transcription_hook(transcription, check_claim, deep_research)
-app.include_router(transcription.router)
-# Optionally call warmup_claim_models() during startup to avoid a first-claim delay.
-```
-
-If running uvicorn from backend/, import `transcription`, `claim_integration`,
-and `fact_checker` as top-level modules consistently. Do not mount a second
-transcription router or set a second callback. These example function names
-are the agreed contract, not verified actual exports from fact_checker.py.
+The combined teammate server now installs the bridge using the actual
+`check_claim` and `research_only` functions, mounts the transcription router,
+and warms the models at startup. Start only one API server (not a second
+transcription app). Existing REST routes remain available and gain an additive
+`verdict_result` field; WebSocket events retain their existing schema.
+`research_only` avoids repeating Search and Answer when the pipeline triggers
+deep research. Answer/Search fallback sources stay visible but never count as
+native Answer citations. Research API source references are preserved as
+provisional references, not independently validated source stances.
 
 Install integration test dependencies and run all tests:
 
@@ -159,7 +151,7 @@ python -m pip install -r backend/requirements-integration.txt
 python -m unittest discover -s tests -v
 ```
 
-The six new integration tests exercise Member 1's actual Session and FastAPI
+The six transcription integration tests exercise Member 1's actual Session and FastAPI
 `/ws/transcribe` route using synthetic Deepgram messages, simulated You.com
 responses, and a fake upstream WebSocket. They require no keys. A real
 microphone/Deepgram/You.com/browser test still needs the completed server,
@@ -167,3 +159,35 @@ frontend, and configured keys. The current transcript relay waits up to 30
 seconds for background fact-checks after the audio stops; a slower research
 response might not reach a closed browser connection, so check that behavior
 with the actual API before the demo.
+
+## Combined backend smoke test
+
+From the repository root, with the project virtual environment active:
+
+```bash
+python -m pip install -r backend/requirements-integration.txt
+python -m unittest discover -s tests -v
+cd backend
+python -m uvicorn server:app --host 127.0.0.1 --port 8000
+```
+
+Both the transcript and fact-checking API are on port 8000. Configure the
+team's authorized `YDC_API_KEY` and `DEEPGRAM_API_KEY` in `backend/.env`;
+never commit those secrets. The backend works from its own directory because
+the teammate modules use top-level imports. Existing frontend WebSocket URL:
+`ws://localhost:8000/ws/transcribe` (origin http://localhost:5173 or :3000).
+Existing REST health URL: `http://localhost:8000/api/health`.
+
+A manual POST to `/api/check` with {"claim": "The Earth orbits the Sun."}
+will use real You.com credits once keys are configured. The raw API result
+and nested `verdict_result` are returned. POST `/api/research` with the same
+claim to manually trigger deeper research; this also consumes credits.
+For live streaming, the server automatically triggers Research according to
+the pipeline verdict, so do not additionally trigger /api/research from the
+frontend for those same events.
+
+The full test suite now contains 72 tests. The seven combined-server tests
+exercise the actual API-client code, caching, formatting, REST and WebSocket
+routes with controlled HTTP and Deepgram fixtures. No actual API request
+has been made during these tests. The team must still run a live
+smoke test with its own keys and finish browser/frontend integration.

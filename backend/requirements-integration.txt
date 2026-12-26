@@ -1,6 +1,4 @@
-# Member 4 integration tests; no API credentials needed for the test suite.
+# Combined backend and integration tests.
 -r requirements-claims.txt
-fastapi
+-r requirements.txt
 websockets>=14
-uvicorn[standard]
-httpx

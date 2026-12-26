@@ -178,25 +178,18 @@ async def check_claim(claim: str):
     return result
 
 
-async def deep_check_claim(
-    claim: str,
-    research_effort: str = "lite"
-):
-    """
-    Run quick fact-checking followed by deeper research.
-    """
+async def research_only(claim: str, research_effort: str = "lite"):
+    """Run only Research; pipeline already performed Search + Answer."""
+    research_data = await research_claim(claim, research_effort)
+    return {
+        "claim": claim,
+        "research": format_research(research_data),
+        "research_triggered": True,
+    }
 
+
+async def deep_check_claim(claim: str, research_effort: str = "lite"):
+    """Existing manual REST endpoint: quick fact-check and then research."""
     result = await check_claim(claim)
-
-    research_data = await research_claim(
-        claim,
-        research_effort
-    )
-
-    result["research"] = format_research(
-        research_data
-    )
-
-    result["research_triggered"] = True
-
+    result.update(await research_only(claim, research_effort))
     return result
