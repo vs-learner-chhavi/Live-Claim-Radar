@@ -68,6 +68,9 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [filter, setFilter] = useState("all");
   const [input, setInput] = useState("");
+  const [online, setOnline] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const video = useRef(null);
   const seen = useRef(new Map());
   const timers = useRef([]);
   const modeRef = useRef(mode);
@@ -93,7 +96,8 @@ export default function App() {
         sources,
       });
     } catch (err) {
-      update(id, { status: "error", answer: err.message });
+      const answer = err instanceof TypeError ? "Could not reach the backend on port 8000." : err.message;
+      update(id, { status: "error", answer });
     }
   }
 
@@ -164,11 +168,41 @@ export default function App() {
   // Hook for teammates: audio calls addTranscript, claim detection calls addClaim.
   useEffect(() => {
     window.claimRadar = {
+      stream: video.current?.srcObject ?? null,
       addTranscript: (t) => modeRef.current !== "paused" && addTranscript(t),
       addClaim: (t) => modeRef.current !== "paused" && addClaim(t),
     };
     return () => delete window.claimRadar;
   });
+
+  // Checks every 5 seconds whether the backend is running.
+  useEffect(() => {
+    const ping = () => fetch(API + "/").then((r) => setOnline(r.ok)).catch(() => setOnline(false));
+    ping();
+    const timer = setInterval(ping, 5000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Shows the chosen browser tab inside the TV. Teammates can read its audio from window.claimRadar.stream.
+  async function showBroadcast() {
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      video.current.srcObject = stream;
+      window.claimRadar.stream = stream;
+      setSharing(true);
+      setMode("live");
+      stream.getVideoTracks()[0].onended = () => { setSharing(false); setMode("off"); };
+    } catch {
+      setSharing(false);
+    }
+  }
+
+  function stop() {
+    video.current.srcObject?.getTracks().forEach((t) => t.stop());
+    video.current.srcObject = null;
+    setSharing(false);
+    setMode("off");
+  }
 
   function submit(e) {
     e.preventDefault();
@@ -183,82 +217,88 @@ export default function App() {
   const shown = claims.filter((c) => filter === "all" || c.status === filter);
   const selected = claims.find((c) => c.id === selectedId);
 
+  const latest = transcript[transcript.length - 1];
+  const stampText = (c) => (c.status === "partial" ? "Partly true" : STATUS[c.status]);
+
   return (
-    <div className="dashboard">
+    <div className="desk">
       <header>
-        <div className="brand">
-          <div className={`radar ${mode}`} />
-          <div>
-            <h1>Live Claim Radar</h1>
-            <p>Claims checked against sources, as they are spoken</p>
-          </div>
-        </div>
-        <div className="controls">
-          <span className={`pill ${mode}`}>{{ off: "Offline", live: "Listening", paused: "Paused" }[mode]}</span>
-          <button className="primary" onClick={() => setMode(mode === "live" ? "paused" : "live")}>
-            {{ off: "Start", live: "Pause", paused: "Resume" }[mode]}
-          </button>
-          <button disabled={mode === "off"} onClick={() => setMode("off")}>Stop</button>
-          <button onClick={playDemo}>Play demo</button>
-          <button disabled={!claims.length} onClick={exportReport}>Export</button>
-          <button onClick={clearSession}>Clear</button>
-        </div>
+        <h1>Claim Radar</h1>
+        <span className={online ? "server up" : "server"}>{online ? "Backend connected" : "Backend not connected"}</span>
       </header>
 
-      <div className="stats">
-        {["all", "supported", "contradicted", "partial", "conflicting", "unverified", "review", "error"].map((s) => (
-          <button key={s} className={`stat ${s} ${filter === s ? "active" : ""}`} onClick={() => setFilter(s)}>
-            <strong>{s === "all" ? claims.length : count(s)}</strong>
-            <span>{s === "all" ? "All claims" : STATUS[s]}</span>
-          </button>
-        ))}
+      <div className="top">
+        <div className="tv">
+          <div className="screen">
+            <video ref={video} autoPlay muted playsInline hidden={!sharing} />
+            {!sharing && <p className="nosignal">No broadcast yet.<br />Press &ldquo;Show broadcast&rdquo; and pick the debate tab.</p>}
+            <span className={`lamp ${mode}`}>{{ off: "Off air", live: "On air", paused: "Paused" }[mode]}</span>
+            {mode === "live" && <span className="wave" aria-hidden="true"><i /><i /><i /><i /><i /></span>}
+            {selected && (
+              <span key={selected.id + selected.status} className={`stamp big ${selected.status}`} role="status">
+                {selected.demo && <small>Demo</small>}{stampText(selected)}
+              </span>
+            )}
+            {(selected || latest) && <div className="caption"><b>{selected ? "Claim" : "Just said"}</b>{selected ? selected.claim : latest.text}</div>}
+          </div>
+          <div className="knobs">
+            <button onClick={showBroadcast}>Show broadcast</button>
+            <button onClick={() => setMode(mode === "live" ? "paused" : "live")}>{{ off: "Start", live: "Pause", paused: "Resume" }[mode]}</button>
+            <button disabled={mode === "off" && !sharing} onClick={stop}>Stop</button>
+            <button onClick={playDemo}>Play demo</button>
+            <button disabled={!claims.length} onClick={exportReport}>Export</button>
+            <button onClick={clearSession}>Clear</button>
+          </div>
+        </div>
+
+        <aside className="tape">
+          <h2>Transcript</h2>
+          <div className="roll">
+            {!transcript.length && <p>Waiting for the first words...</p>}
+            {[...transcript].reverse().map((t) => (
+              <p key={t.id}><time>{t.time}</time>{t.text}</p>
+            ))}
+          </div>
+        </aside>
       </div>
 
       <form onSubmit={submit}>
-        <input aria-label="Claim to check" value={input} onChange={(e) => setInput(e.target.value)} placeholder="Type a claim and press Enter" />
-        <button className="primary">Check claim</button>
+        <input aria-label="Claim to check" value={input} onChange={(e) => setInput(e.target.value)} placeholder="Write down a claim and press Enter" />
+        <button>Check it</button>
       </form>
 
       <main>
-        <section>
-          <h2>Live transcript</h2>
-          <div className="scroll">
-            {!transcript.length && <p className="empty">Nothing yet. Play the demo or type a claim.</p>}
-            {[...transcript].reverse().map((t) => (
-              <p className="line" key={t.id}><time>{t.time}</time>{t.text}</p>
-            ))}
+        <section className="board">
+          <div className="boardhead">
+            <h2>Claim board</h2>
+            <select aria-label="Filter claims" value={filter} onChange={(e) => setFilter(e.target.value)}>
+              <option value="all">All ({claims.length})</option>
+              {Object.keys(STATUS).filter((s) => s !== "checking").map((s) => (
+                <option key={s} value={s}>{STATUS[s]} ({count(s)})</option>
+              ))}
+            </select>
           </div>
-        </section>
-
-        <section>
-          <h2>Claim timeline</h2>
-          <div className="scroll">
-            {!shown.length && <p className="empty">No claims here.</p>}
+          <div className="pins">
+            {!shown.length && <p className="hint">Claims get pinned here.</p>}
             {shown.map((c) => (
-              <button key={c.id} className={`card ${c.status} ${c.id === selectedId ? "active" : ""}`} onClick={() => setSelectedId(c.id)}>
-                <span className="meta">
-                  <time>{c.time}</time>
-                  <span className="badge">{c.demo ? "Demo: " : ""}{STATUS[c.status]}</span>
-                </span>
+              <button key={c.id} className={`card ${c.id === selectedId ? "active" : ""}`} onClick={() => setSelectedId(c.id)}>
+                <time>{c.time}</time>
                 {c.claim}
+                <span className={`stamp ${c.status}`}>{c.demo ? "Demo: " : ""}{stampText(c)}</span>
               </button>
             ))}
           </div>
         </section>
 
-        <section>
-          <h2>Evidence</h2>
-          <div className="scroll">
+        <section className="folder">
+          <h2>Case file</h2>
+          <div className="sheet">
             {!selected ? (
-              <p className="empty">Select a claim to see its evidence.</p>
+              <p>Pick a card from the board to open its file.</p>
             ) : (
               <>
                 <h3>{selected.claim}</h3>
-                {selected.status === "checking" ? (
-                  <div className="loading" role="status" aria-label="Checking"><i /><i /><i /></div>
-                ) : (
-                  <p className={`answer ${selected.status}`}>{selected.answer}</p>
-                )}
+                <p className="answer">{selected.status === "checking" ? "Searching the sources..." : selected.answer}</p>
                 {!selected.demo && selected.status === "error" && (
                   <button onClick={() => runCheck(selected.id, selected.claim)}>Retry</button>
                 )}
@@ -268,11 +308,10 @@ export default function App() {
                   </button>
                 )}
                 {selected.researchText && <p className="answer">{selected.researchText}</p>}
-                {selected.sources.length > 0 && <h2>Sources ({selected.sources.length})</h2>}
                 {selected.sources.map((s) => (
                   <article key={s.url}>
                     <a href={s.url} target="_blank" rel="noreferrer">{s.title}</a>
-                    <small>{host(s.url)}{s.date && ` | ${s.date.slice(0, 10)}`}</small>
+                    <small>{host(s.url)}{s.date && `, ${s.date.slice(0, 10)}`}</small>
                     <p>{s.snippet}</p>
                   </article>
                 ))}
@@ -284,4 +323,3 @@ export default function App() {
     </div>
   );
 }
-
