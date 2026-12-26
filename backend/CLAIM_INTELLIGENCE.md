@@ -38,7 +38,7 @@ Do not commit the model files or your virtual environment.
 At runtime, both models are loaded locally and reused across sessions; if
 unavailable the extractor falls back rather than crashing. Run
 `python -m backend.claim_nlp` to verify both models are ready. Run the unit
-tests after installing both models to exercise all 47 tests. Without models,
+tests after installing both models to exercise all 59 tests. Without models,
 the original rules still work and the model-specific test classes are skipped.
 If installing models while the server is already running, restart it.
 
@@ -57,6 +57,50 @@ are retained as `suggested_verdict`; a model label without explicit citations
 and without assessed source stances remains `unverified` and triggers research.
 `citation_count` counts distinct cited URLs, not retrieved search-result URLs.
 The existing result fields and four event types are unchanged.
+
+### Agreed verdict labels
+
+Member 2 can return `Verdict: Supported`, `Verdict: Partially Supported`,
+`Verdict: Unsupported`, `Verdict: Conflicting Evidence`, or
+`Verdict: Insufficient Evidence`. These map to `supported`,
+`partially_supported`, `contradicted`, `conflicting`, and `unverified`
+respectively. This assumes "Unsupported" means affirmatively contradicted;
+missing evidence should be labeled "Insufficient Evidence."
+
+### Proposed normalized Research result
+
+The engine accepts either a raw Research `output` object or a normalized
+`research` wrapper/direct object. For example (synthetic fixture):
+
+```json
+{
+  "research": {
+    "verdict": "Unsupported",
+    "summary": "Evidence refutes the claim.",
+    "findings": [
+      {
+        "source_id": "s1",
+        "stance": "contradicts",
+        "excerpt": "Example excerpt with contrary data."
+      }
+    ],
+    "sources": [
+      {"id": "s1", "name": "Example report", "url": "https://example.org/report"}
+    ],
+    "citations": [{"source_id": "s1"}],
+    "status": "completed"
+  }
+}
+```
+
+An explicit `verdict` field or a verdict label at the start of `summary`
+helps classify the conclusion. Plain-text findings can be included but aren't
+assumed to have an evidence stance. For evidence comparison use findings with
+explicit `stance`, `excerpt`, and a known `source_id` or `url`.
+Failed or incomplete Research keeps the quick verdict and reports
+`research_status: "failed"` or `"incomplete"`; a completed but insufficient
+result is `"inconclusive"`. No raw API error text is exposed. The actual
+Research API response has not yet been tested against this proposed wrapper.
 
 The upgraded extractor uses spaCy POS/dependency parsing to identify factual
 statement candidates and split clearly independent clauses. The semantic

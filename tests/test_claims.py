@@ -209,6 +209,99 @@ class WrappedResponseTests(unittest.TestCase):
         self.assertFalse(result["needs_research"])
 
 
+class AgreedContractTests(unittest.TestCase):
+    def test_all_agreed_quick_labels(self):
+        labels = {
+            "Supported": "supported",
+            "Partially Supported": "partially_supported",
+            "Unsupported": "contradicted",
+            "Conflicting Evidence": "conflicting",
+            "Insufficient Evidence": "unverified",
+        }
+        for label, canonical in labels.items():
+            with self.subTest(label=label):
+                raw = wrapped_answer(f"Verdict: {label}\nExplanation.", [
+                    {"url": "https://example.org/report", "excerpts": ["Example excerpt."]}
+                ])
+                result = assess_verdict("Fixture", raw)
+                self.assertEqual(result["verdict"], canonical)
+                self.assertEqual(result["suggested_verdict"], canonical)
+                self.assertEqual(result["needs_research"], canonical in {"partially_supported", "conflicting", "unverified"})
+
+    def test_unsupported_without_citation_remains_unverified(self):
+        result = assess_verdict("Fixture", wrapped_answer("Verdict: Unsupported. Explanation."))
+        self.assertEqual(result["suggested_verdict"], "contradicted")
+        self.assertEqual(result["verdict"], "unverified")
+
+    def test_normalized_research_summary_and_citations(self):
+        raw = {"research": {"summary": "Verdict: Unsupported\nThe evidence refutes it.",
+                            "findings": ["The official data reports a different number."],
+                            "sources": [{"id": "s1", "name": "Official fixture",
+                                         "url": "https://example.org/report", "excerpts": ["A different value."]}],
+                            "citations": [{"source_id": "s1"}], "status": "completed"}}
+        result = assess_verdict("Fixture", raw, researched=True)
+        self.assertEqual(result["verdict"], "contradicted")
+        self.assertEqual(result["research_status"], "complete")
+        self.assertEqual(result["citation_count"], 1)
+        self.assertEqual(result["sources"][0]["title"], "Official fixture")
+
+    def test_normalized_research_source_linked_findings_compare_stances(self):
+        raw = {"summary": "Two accounts disagree.", "status": "completed",
+               "sources": [
+                   {"id": "s1", "url": "https://example.org/a"},
+                   {"id": "s2", "url": "https://example.org/b"},
+               ],
+               "findings": [
+                   {"source_id": "s1", "stance": "supports", "excerpt": "Reports the figure."},
+                   {"source_id": "s2", "stance": "contradicts", "excerpt": "Reports a different figure."},
+               ]}
+        result = assess_verdict("Fixture", raw, researched=True)
+        self.assertEqual(result["verdict"], "conflicting")
+        self.assertEqual(len(result["supporting_evidence"]), 1)
+        self.assertEqual(len(result["contradicting_evidence"]), 1)
+
+    def test_normalized_unlinked_finding_is_not_evidence(self):
+        raw = {"status": "completed", "summary": "Verdict: Supported",
+               "sources": [{"id": "s1", "url": "https://example.org/a"}],
+               "citations": [{"source_id": "unknown"}],
+               "findings": [{"source_url": "https://example.net/unlisted", "stance": "supports", "excerpt": "Yes."}]}
+        result = assess_verdict("Fixture", raw, researched=True)
+        self.assertEqual(result["verdict"], "unverified")
+        self.assertEqual(result["research_status"], "inconclusive")
+        self.assertEqual(result["citation_count"], 0)
+        self.assertEqual(result["supporting_evidence"], [])
+
+    def test_normalized_research_sources_without_citations_are_not_proof(self):
+        result = assess_verdict("Fixture", {"research": {
+            "summary": "Verdict: Supported.", "sources": [{"url": "https://example.org/a"}],
+            "citations": [], "status": "completed"}}, researched=True)
+        self.assertEqual(result["verdict"], "unverified")
+        self.assertEqual(result["research_status"], "inconclusive")
+        self.assertEqual(result["suggested_verdict"], "supported")
+
+    def test_failed_research_payload_does_not_become_success(self):
+        raw = {"research": {"status": "failed", "summary": "Verdict: Supported",
+                            "citations": [{"url": "https://example.org/a"}]}}
+        result = assess_verdict("Fixture", raw, researched=True)
+        self.assertEqual(result["research_status"], "failed")
+        self.assertEqual(result["verdict"], "unverified")
+        self.assertEqual(result["citation_count"], 0)
+
+    def test_pending_research_does_not_become_success(self):
+        for raw in ({"research": {"status": "in_progress", "summary": "Verdict: Supported"}},
+                    {"research": None, "research_triggered": True}):
+            with self.subTest(raw=raw):
+                result = assess_verdict("Fixture", raw, researched=True)
+                self.assertEqual(result["research_status"], "incomplete")
+                self.assertEqual(result["verdict"], "unverified")
+
+    def test_outer_research_error(self):
+        result = assess_verdict("Fixture", {"research": None, "research_triggered": True,
+                                             "errors": {"research": "timeout"}}, researched=True)
+        self.assertEqual(result["research_status"], "failed")
+
+
+
 async def collect(pipeline, text):
     return [event async for event in pipeline.process(text, timestamp=3.0)]
 
@@ -239,6 +332,39 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[1]["result"]["suggested_verdict"], "partially_supported")
         self.assertEqual(events[1]["result"]["verdict"], "unverified")
         self.assertEqual(events[-1]["result"]["research_status"], "inconclusive")
+
+    async def test_structured_research_result_updates_claim(self):
+        async def quick(claim):
+            return wrapped_answer("Verdict: Insufficient Evidence")
+        async def deep(claim):
+            return {"research": {"summary": "Verdict: Supported",
+                                 "citations": [{"url": "https://example.org/report", "excerpt": "Documented."}],
+                                 "status": "completed"}}
+        events = await collect(FactCheckPipeline(quick, deep), "GDP increased by 5%.")
+        self.assertEqual(events[-1]["result"]["verdict"], "supported")
+        self.assertEqual(events[-1]["result"]["research_status"], "complete")
+        self.assertEqual(events[1]["result"]["claim_id"], events[-1]["result"]["claim_id"])
+
+    async def test_returned_failed_research_preserves_quick_result(self):
+        async def quick(claim):
+            return wrapped_answer("Verdict: Partially Supported", [
+                {"url": "https://example.org/report"}])
+        async def deep(claim):
+            return {"research": None, "errors": {"research": "timeout"}}
+        events = await collect(FactCheckPipeline(quick, deep), "GDP increased by 5%.")
+        self.assertEqual(events[-1]["result"]["research_status"], "failed")
+        self.assertEqual(events[-1]["result"]["verdict"], "partially_supported")
+        self.assertFalse(events[-1]["result"]["needs_research"])
+
+    async def test_incomplete_research_preserves_quick_result(self):
+        async def quick(claim):
+            return wrapped_answer()
+        async def deep(claim):
+            return {"research": {"status": "queued"}}
+        events = await collect(FactCheckPipeline(quick, deep), "GDP increased by 5%.")
+        self.assertEqual(events[-1]["result"]["research_status"], "incomplete")
+        self.assertEqual(events[-1]["result"]["verdict"], "unverified")
+        self.assertEqual(events[-1]["result"]["suggested_verdict"], "partially_supported")
 
     async def test_quick_then_research(self):
         async def quick(claim):
