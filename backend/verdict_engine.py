@@ -1,14 +1,17 @@
 """Evidence normalization, conservative verdicts and async pipeline orchestration.
 
 Integration contract (all dicts are JSON serializable):
-* Quick checker: async check_claim(claim_text) -> {"search": {...}, "answer": {...}}
+* Quick checker: async check_claim(claim_text) -> {"quick_check": {
+  "text": ..., "citations": [...], "web_results": [...]}, "search_evidence": [...]}
+  Legacy {"search": {...}, "answer": {...}} also works.
 * Deep researcher: async deep_research(claim_text) -> {"output": {...}}
 * Compact normalized evidence: {"url", "title", "excerpt", "stance",
   "date" (optional), "relevant" (optional), "source_type" (optional)}
   stance: supports | contradicts | partial | neutral.
 * Optional explicit Answer labels: "Verdict: supported" etc. at start of a line.
-  Only use explicit labels with actual citations; do not infer stance from
-  unrelated snippets. Generated judgments are provisional, not proof.
+  A standalone leading verdict ("Partially supported. ...") is also accepted.
+  Only promote explicit labels with actual citations to a verdict. Uncited
+  model labels are retained as suggested_verdict, not proof.
 
 FactCheckPipeline takes injected functions so no keys/network are necessary for
 unit tests; the server owns API calls, transport, and per-session concurrency.
@@ -33,6 +36,13 @@ _LABEL = re.compile(
     r"^\s*(?:[-*]\s*)?\*{0,2}verdict\*{0,2}\s*:\s*\*{0,2}"
     r"(partially[ _-]supported|supported|contradicted|conflicting|unverified)"
     r"\*{0,2}(?:\s*[.!]?\s*)$", re.I | re.M,
+)
+
+
+_LEADING_LABEL = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*{0,2}verdict\*{0,2}\s*:\s*)?\*{0,2}"
+    r"(partially[ _-]supported|supported|contradicted|conflicting|unverified)"
+    r"\*{0,2}\s*(?:[.!:]|$)", re.I,
 )
 
 
@@ -77,6 +87,7 @@ def _source(item: dict, *, allow_stance: bool = False) -> dict | None:
         return None
     excerpt = (
         _text(item.get("excerpt")) or _text(item.get("excerpts"))
+        or _text(item.get("highlights"))
         or _text(_dict(item.get("contents")).get("highlights"))
         or _text(item.get("snippets")) or _text(item.get("description"))
         or _text(nested.get("excerpt"))
@@ -89,7 +100,7 @@ def _source(item: dict, *, allow_stance: bool = False) -> dict | None:
         "title": _text(item.get("title")) or _text(nested.get("title")) or urlsplit(url).hostname,
         "excerpt": excerpt,
         "stance": stance,
-        "date": item.get("date") or item.get("page_age") or nested.get("date"),
+        "date": item.get("date") or item.get("publication_date") or item.get("page_age") or nested.get("date"),
         "source_type": item.get("source_type", "unknown"),
     }
 
@@ -112,7 +123,7 @@ def _verdict_label(content, explicit=None) -> str | None:
         if label in VERDICTS:
             return label
     if isinstance(content, str):
-        match = _LABEL.search(content)
+        match = _LABEL.search(content) or _LEADING_LABEL.match(content)
         if match:
             return re.sub(r"[ -]", "_", match.group(1).lower())
     return None
@@ -121,14 +132,26 @@ def _verdict_label(content, explicit=None) -> str | None:
 def _collect(result: dict, researched: bool) -> tuple[list[dict], list[dict], str, str | None]:
     """Read documented You.com shapes; never assign a stance to raw search hits."""
     if researched:
-        output = _dict(result.get("output"))
-        content = output.get("content", result.get("content", ""))
+        # The agreed quick response has research=null; if the future adapter
+        # wraps a standard Research output in "research", unwrap it here.
+        research = _dict(result.get("research")) or result
+        output = _dict(research.get("output"))
+        content = output.get("content", research.get("content", research.get("text", "")))
         structured = _dict(content)
         answer_text = _text(content) or _text(structured.get("summary"))
-        explicit = structured.get("verdict") or result.get("verdict")
-        citations = _list(output.get("sources")) or _list(result.get("sources"))
+        explicit = structured.get("verdict") or research.get("verdict")
+        citations = _list(output.get("sources")) or _list(research.get("sources")) or _list(research.get("citations"))
         search_items = []
-        assessments = _list(result.get("evidence")) + _list(structured.get("evidence"))
+        assessments = _list(research.get("evidence")) + _list(structured.get("evidence"))
+    elif isinstance(result.get("quick_check"), dict):
+        quick = result["quick_check"]
+        errors = _dict(result.get("errors"))
+        answer_text = _text(quick.get("text")) if not errors.get("answer") else ""
+        explicit = (quick.get("verdict") or result.get("verdict")) if not errors.get("answer") else None
+        citations = _list(quick.get("citations")) if not errors.get("answer") else []
+        search_items = _list(quick.get("web_results")) + _list(result.get("search_evidence"))
+        # Search snippets/highlights are retrieved text, not assessed stances.
+        assessments = _list(result.get("evidence")) + _list(quick.get("evidence"))
     else:
         answer = _dict(result.get("answer"))
         answer_text = _text(answer.get("answer")) or _text(result.get("answer"))
@@ -146,11 +169,13 @@ def _collect(result: dict, researched: bool) -> tuple[list[dict], list[dict], st
             citation = {"url": citation}
         item = _source(citation)
         if item:
+            item["source_type"] = "answer_citation" if not researched else "research_source"
             cited_sources.append(item)
             sources.append(item)
     for raw in search_items:
         item = _source(raw)
         if item:
+            item["source_type"] = "search_result"
             sources.append(item)
 
     available = {s["url"] for s in sources}
@@ -203,6 +228,9 @@ def assess_verdict(claim: dict | str, result: dict, *, researched: bool = False,
         "conflicting": "Available evidence or assessments disagree.",
         "unverified": "Insufficient verifiable evidence to reach a conclusion.",
     }[verdict]
+    if verdict == "unverified" and label and not cited:
+        explanation = ("The Answer API suggested a verdict but did not provide explicit "
+                       "citations or assessed evidence. Further verification is needed.")
     return {
         "claim_id": claim_obj.get("claim_id"),
         "claim": claim_obj.get("claim", ""),
@@ -211,6 +239,8 @@ def assess_verdict(claim: dict | str, result: dict, *, researched: bool = False,
         "verdict": verdict,
         "provisional": not researched or basis != "compared_evidence" or verdict in {"unverified", "conflicting", "partially_supported"},
         "basis": basis,
+        "suggested_verdict": label,
+        "citation_count": len({s["url"] for s in cited}),
         "explanation": explanation,
         "summary": summary,
         "supporting_evidence": supporting,

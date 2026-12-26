@@ -38,7 +38,7 @@ Do not commit the model files or your virtual environment.
 At runtime, both models are loaded locally and reused across sessions; if
 unavailable the extractor falls back rather than crashing. Run
 `python -m backend.claim_nlp` to verify both models are ready. Run the unit
-tests after installing both models to exercise all 40 tests. Without models,
+tests after installing both models to exercise all 47 tests. Without models,
 the original rules still work and the model-specific test classes are skipped.
 If installing models while the server is already running, restart it.
 
@@ -49,6 +49,14 @@ The previously shared interfaces are unchanged. Use one
 transcription text and timestamp into its async `process` method. Each claim
 dictionary retains its ID, text, original utterance, category, timestamp and
 search query. The pipeline keeps the same four event types and verdict fields.
+
+The verdict engine accepts both the original raw Search/Answer wrapper and
+Member 2's actual `quick_check.text`, `quick_check.citations`,
+`quick_check.web_results`, `search_evidence` response. Leading verdict labels
+are retained as `suggested_verdict`; a model label without explicit citations
+and without assessed source stances remains `unverified` and triggers research.
+`citation_count` counts distinct cited URLs, not retrieved search-result URLs.
+The existing result fields and four event types are unchanged.
 
 The upgraded extractor uses spaCy POS/dependency parsing to identify factual
 statement candidates and split clearly independent clauses. The semantic
@@ -68,5 +76,5 @@ The local parser and guards are English-first heuristics, not a perfect
 fact/entailment classifier. They may miss implicit facts, shared-subject clauses,
 complex conditional speech, and paraphrases with different entities or units.
 The threshold is a starting heuristic checked on fixture cases, not calibrated
-on a large labeled dataset. Both MiniLM and spaCy medium configurations pass the 40 tests in our Linux test environment; the Intel Mac installation needs local verification. The tests use real local NLP models but simulated
+on a large labeled dataset. Both MiniLM and spaCy medium configurations pass the test suite in our Linux test environment; the Intel Mac installation needs local verification. The tests use real local NLP models but simulated
 You.com responses; a live audio-to-API integration test is still needed.

@@ -140,6 +140,75 @@ class VerdictTests(unittest.TestCase):
         self.assertFalse(result["needs_research"])
 
 
+def wrapped_answer(text="Partially supported. Only the quarter is documented.", citations=None, errors=None):
+    """Synthetic minimal fixture matching the real teammate JSON structure."""
+    return {
+        "claim": "The growth rate was 8.2% in the full year.",
+        "quick_check": {
+            "text": text,
+            "citations": citations or [],
+            "web_results": [{"url": "https://example.org/news", "title": "Quarterly report",
+                             "snippets": ["The second quarter grew by 8.2%."]}],
+        },
+        "search_evidence": [{"url": "https://example.org/statistics",
+                             "title": "Official fixture", "highlights": ["Q2: 8.2%."],
+                             "publication_date": "2025-11-28"}],
+        "research": None, "research_triggered": False,
+        "status": "pending_verdict", "errors": errors or {"search": None, "answer": None},
+        "cached": False,
+    }
+
+
+class WrappedResponseTests(unittest.TestCase):
+    def test_uncited_suggestion_and_search_sources_retained(self):
+        result = assess_verdict("Fixture claim", wrapped_answer())
+        self.assertEqual(result["suggested_verdict"], "partially_supported")
+        self.assertEqual(result["verdict"], "unverified")
+        self.assertEqual(result["citation_count"], 0)
+        self.assertEqual(len(result["sources"]), 2)
+        self.assertTrue(result["needs_research"])
+        self.assertTrue(result["provisional"])
+        self.assertIn("Only the quarter", result["summary"])
+        self.assertEqual(result["sources"][1]["excerpt"], "Q2: 8.2%.")
+        self.assertEqual(result["sources"][1]["date"], "2025-11-28")
+        self.assertTrue(all(source["stance"] == "neutral" for source in result["sources"]))
+
+    def test_cited_wrapped_answer(self):
+        result = assess_verdict("Fixture claim", wrapped_answer(
+            citations=[{"citation_number": 1, "url": "https://example.org/statistics",
+                        "excerpts": ["Q2: 8.2%."]}]
+        ))
+        self.assertEqual(result["verdict"], "partially_supported")
+        self.assertEqual(result["citation_count"], 1)
+        self.assertEqual(result["basis"], "cited_answer")
+        self.assertTrue(result["needs_research"])
+
+    def test_uncited_supported_never_becomes_proof(self):
+        result = assess_verdict("Fixture", wrapped_answer(text="Supported. All the figures match."))
+        self.assertEqual(result["suggested_verdict"], "supported")
+        self.assertEqual(result["verdict"], "unverified")
+
+    def test_arbitrary_text_not_treated_as_verdict(self):
+        result = assess_verdict("Fixture", wrapped_answer(text="The claim is discussed in evidence."))
+        self.assertIsNone(result["suggested_verdict"])
+        self.assertEqual(result["verdict"], "unverified")
+
+    def test_answer_error_still_retains_search_evidence(self):
+        result = assess_verdict("Fixture", wrapped_answer(errors={"answer": "timeout", "search": None}))
+        self.assertEqual(result["verdict"], "unverified")
+        self.assertIsNone(result["suggested_verdict"])
+        self.assertEqual(len(result["sources"]), 2)
+
+    def test_nested_research_output(self):
+        result = assess_verdict("Fixture", {"research": {"output": {
+            "content": "Verdict: supported",
+            "sources": [{"url": "https://example.org/report"}],
+        }}}, researched=True)
+        self.assertEqual(result["verdict"], "supported")
+        self.assertEqual(result["citation_count"], 1)
+        self.assertFalse(result["needs_research"])
+
+
 async def collect(pipeline, text):
     return [event async for event in pipeline.process(text, timestamp=3.0)]
 
@@ -158,6 +227,18 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["result"]["verdict"], "supported")
         self.assertEqual(await collect(pipeline, "GDP increased by 5%!"), [])
         self.assertEqual(len(calls), 1)
+
+    async def test_wrapped_quick_response_triggers_research(self):
+        async def quick(claim):
+            return wrapped_answer()
+        async def deep(claim):
+            return {}
+        events = await collect(FactCheckPipeline(quick, deep), "GDP increased by 5%.")
+        self.assertEqual([e["type"] for e in events],
+                         ["claim_detected", "quick_result", "research_started", "research_result"])
+        self.assertEqual(events[1]["result"]["suggested_verdict"], "partially_supported")
+        self.assertEqual(events[1]["result"]["verdict"], "unverified")
+        self.assertEqual(events[-1]["result"]["research_status"], "inconclusive")
 
     async def test_quick_then_research(self):
         async def quick(claim):
