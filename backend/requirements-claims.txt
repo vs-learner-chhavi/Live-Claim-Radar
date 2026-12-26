@@ -1,0 +1,4 @@
+# Member 4. Install in the same Python environment that runs the backend.
+# Intel macOS uses spaCy medium vectors, avoiding unavailable ONNX wheels.
+spacy==3.8.21
+fastembed==0.10.0; sys_platform != "darwin" or platform_machine != "x86_64"
