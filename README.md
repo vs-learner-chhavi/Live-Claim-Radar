@@ -1,0 +1,1 @@
+Live Claim Radar listens to a speech or debate and shows evidence on screen a few seconds later. You add speech-to-text and the overlay, while Web Search and Answer do quick checks and Research handles disputed claims.
