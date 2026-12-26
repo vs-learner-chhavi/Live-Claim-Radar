@@ -14,17 +14,21 @@ Messages sent to the browser:
     {"type": "final",     ...same fields}   a segment that will not change
     {"type": "utterance", ...same fields}   a whole statement, ready to fact-check
     {"type": "error", "message"}
+    {"type": "warning", "message"}
     {"type": "done"}
 """
 import asyncio
 import json
 import logging
 import os
+import ssl
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from urllib.parse import urlencode
 
+import certifi
 import websockets
+from websockets.exceptions import ConnectionClosed
 from fastapi import APIRouter, FastAPI, WebSocket
 
 log = logging.getLogger("transcription")
@@ -43,6 +47,19 @@ ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000"
 ).split(",")
 
+# Quick API timeout (35s) + Research timeout (180s) + breathing room.
+# Keep the browser connected after the audio ends while legitimate results drain.
+FACT_CHECK_DRAIN_SECONDS = float(os.getenv("FACT_CHECK_DRAIN_SECONDS", "240"))
+
+
+def deepgram_ssl_context():
+    # Preserve system/custom SSL trust, and add the bundled public CA store.
+    # Never disable certificate verification.
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 router = APIRouter()
 
 # Claim-checking teammate: set this to an async function(utterance, send).
@@ -56,12 +73,15 @@ class Session:
         self.started_at = None  # wall-clock time of the first audio chunk
         self.pending = []  # final segments of the statement in progress
         self.tasks = set()
+        self.audio_stopped = False
+        self.disconnected = False
+        self.had_utterance = False
 
     async def send(self, message: dict):
         try:
             await self.browser.send_json(message)
         except Exception:
-            pass  # the browser has already gone
+            self.disconnected = True  # the browser has already gone
 
     def segments(self, alternative: dict, kind: str):
         """Split one Deepgram result into one segment per speaker."""
@@ -89,6 +109,7 @@ class Session:
             "end": self.pending[-1]["end"],
         }
         self.pending = []
+        self.had_utterance = True
         await self.send(utterance)
         if on_utterance:
             # Run in the background so a slow fact-check never stalls transcription.
@@ -109,10 +130,6 @@ class Session:
             return
         alternative = message["channel"]["alternatives"][0]
         is_final = message.get("is_final", False)
-        if is_final:
-            print([(w["word"], w.get("speaker")) for w in alternative.get("words", [])])
-        
-        is_final = message.get("is_final", False)
         for segment in self.segments(alternative, "final" if is_final else "interim"):
             if is_final:
                 if self.pending and self.pending[-1]["speaker"] != segment["speaker"]:
@@ -127,21 +144,31 @@ async def browser_to_deepgram(browser: WebSocket, deepgram, session: Session):
     while True:
         message = await browser.receive()
         if message["type"] == "websocket.disconnect":
+            session.disconnected = True
+            session.audio_stopped = True
             break
         if message.get("bytes"):
             if session.started_at is None:
                 session.started_at = datetime.now(timezone.utc)
             await deepgram.send(message["bytes"])
         elif message.get("text") and json.loads(message["text"]).get("type") == "stop":
+            session.audio_stopped = True
             break
-    # Deepgram returns the last results, then closes the connection.
-    await deepgram.send(json.dumps({"type": "CloseStream"}))
+    # Deepgram may already have finished a finite WAV when stop arrives.
+    try:
+        await deepgram.send(json.dumps({"type": "CloseStream"}))
+    except ConnectionClosed:
+        if not session.audio_stopped:
+            raise
 
 
 async def deepgram_to_browser(deepgram, session: Session):
-    async for raw in deepgram:
-        await session.handle(json.loads(raw))
-    await session.flush()
+    try:
+        async for raw in deepgram:
+            await session.handle(json.loads(raw))
+    finally:
+        # Keep finalized audio even if the provider closes before UtteranceEnd.
+        await session.flush()
 
 
 async def keep_alive(deepgram):
@@ -167,7 +194,7 @@ async def transcribe(browser: WebSocket):
     try:
         url = f"{DEEPGRAM_URL}?{urlencode(DEEPGRAM_PARAMS)}"
         async with websockets.connect(
-            url, additional_headers={"Authorization": f"Token {key}"}
+            url, additional_headers={"Authorization": f"Token {key}"}, ssl=deepgram_ssl_context()
         ) as deepgram:
             await session.send({"type": "ready"})
             upload = asyncio.create_task(browser_to_deepgram(browser, deepgram, session))
@@ -181,21 +208,37 @@ async def transcribe(browser: WebSocket):
                     task.result()  # surface errors
                 if upload in done:
                     await asyncio.wait_for(download, timeout=10)
-                else:
-                    await session.send(
-                        {"type": "error", "message": "Deepgram closed the connection"}
-                    )
+                elif not session.audio_stopped:
+                    # Finite audio providers can finish before the downstream
+                    # quick/research tasks. Do not invalidate accepted claims.
+                    await session.send({
+                        "type": "warning" if session.had_utterance else "error",
+                        "message": "Deepgram closed the connection; waiting for pending fact-checks."
+                                   if session.had_utterance else "Deepgram closed the connection",
+                    })
             finally:
                 for task in (upload, download, ping):
                     task.cancel()
                 await asyncio.gather(upload, download, ping, return_exceptions=True)
     except Exception as exc:
         log.exception("transcription failed")
-        await session.send({"type": "error", "message": f"Transcription failed: {exc}"})
+        await session.send({
+            "type": "warning" if session.had_utterance else "error",
+            "message": f"Transcription ended: {exc}" if session.had_utterance else f"Transcription failed: {exc}",
+        })
 
-    # Give running fact-checks a chance to deliver before closing.
+    # Deepgram's socket and the browser socket have separate lifetimes.
+    # Drain already accepted utterances, even if Deepgram ended unexpectedly.
     if session.tasks:
-        await asyncio.wait(session.tasks, timeout=30)
+        pending = set(session.tasks)
+        if not session.disconnected:
+            _, pending = await asyncio.wait(pending, timeout=FACT_CHECK_DRAIN_SECONDS)
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if not session.disconnected:
+                await session.send({"type": "warning", "message": "Some fact-checks timed out before completion."})
     await session.send({"type": "done"})
     try:
         await browser.close()

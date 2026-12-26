@@ -6,6 +6,7 @@ network calls are used, including when testing the actual WebSocket route.
 import asyncio
 import json
 import os
+import ssl
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -198,6 +199,40 @@ class WebSocketIntegrationTests(unittest.TestCase):
                         self.assertEqual(ws.receive_json()["type"], "done")
                 connect.assert_called_once()
             self.assertEqual(calls, ["GDP increased by 7%."])
+
+
+    def test_upstream_closes_while_fact_check_is_still_running(self):
+        class FiniteDeepgram(FakeDeepgram):
+            async def send(self, payload):
+                if isinstance(payload, bytes):
+                    await self.queue.put(deepgram_message())
+                    await self.queue.put(None)
+                else:
+                    await super().send(payload)
+
+        async def quick(text):
+            await asyncio.sleep(0.08)
+            return quick_fixture()
+
+        with patch.object(transcription, "on_utterance", None), patch.dict(os.environ, {"DEEPGRAM_API_KEY": "fixture-token"}):
+            install_transcription_hook(transcription, quick)
+            with patch.object(transcription.websockets, "connect", return_value=FiniteDeepgram()):
+                with TestClient(transcription.app) as client:
+                    with client.websocket_connect("/ws/transcribe", headers={"origin": "http://localhost:5173"}) as ws:
+                        self.assertEqual(ws.receive_json()["type"], "ready")
+                        ws.send_bytes(b"finite-audio")
+                        events = [ws.receive_json() for _ in range(6)]
+        types = [event["type"] for event in events]
+        self.assertIn("warning", types)
+        self.assertNotIn("error", types)
+        self.assertIn("quick_result", types)
+        self.assertEqual(types[-1], "done")
+        self.assertEqual(next(e["result"]["verdict"] for e in events if e["type"] == "quick_result"), "supported")
+
+    def test_tls_verification_is_enabled(self):
+        context = transcription.deepgram_ssl_context()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
 
 if __name__ == "__main__":

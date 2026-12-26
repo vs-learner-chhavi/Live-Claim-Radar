@@ -155,10 +155,13 @@ The six transcription integration tests exercise Member 1's actual Session and F
 `/ws/transcribe` route using synthetic Deepgram messages, simulated You.com
 responses, and a fake upstream WebSocket. They require no keys. A real
 microphone/Deepgram/You.com/browser test still needs the completed server,
-frontend, and configured keys. The current transcript relay waits up to 30
-seconds for background fact-checks after the audio stops; a slower research
-response might not reach a closed browser connection, so check that behavior
-with the actual API before the demo.
+frontend, and configured keys. The transcript relay keeps the browser connection open for accepted claims
+after Deepgram audio ends, up to 240 seconds by default (configurable with
+FACT_CHECK_DRAIN_SECONDS). Keep the browser open to receive Research results.
+An upstream closure after a finalized utterance is a warning, not a reason
+to discard the pending verdict. The client sends a stop at the end of finite
+WAV audio to flush the provider. TLS verification remains enabled with both
+the platform trust store and certifi's CA bundle.
 
 ## Combined backend smoke test
 
@@ -186,7 +189,7 @@ For live streaming, the server automatically triggers Research according to
 the pipeline verdict, so do not additionally trigger /api/research from the
 frontend for those same events.
 
-The full test suite now contains 72 tests. The seven combined-server tests
+The full test suite now contains 77 tests, including the smoke-client and audio drain tests. The seven combined-server tests
 exercise the actual API-client code, caching, formatting, REST and WebSocket
 routes with controlled HTTP and Deepgram fixtures. No actual API request
 has been made during these tests. The team must still run a live

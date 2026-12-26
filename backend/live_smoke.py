@@ -70,31 +70,28 @@ async def run_audio(audio: bytes, url: str, *, output=print, chunk_delay=0.1,
         for i in range(0, len(audio), 3200):
             await ws.send(audio[i:i + 3200])
             await asyncio.sleep(chunk_delay)
-        output("Audio sent. Waiting for a finalized utterance and fact-check...")
+        # This is a finite WAV, not an ongoing microphone. Signal EOF now,
+        # so Deepgram flushes before its own connection closes.
+        await ws.send(json.dumps({"type": "stop"}))
+        output("Audio sent and stop requested. Waiting for a finalized utterance and fact-check...")
 
+        seen_claim = False
         seen_quick = False
         needs_research = False
         success = False
-        stopped = False
         loop = asyncio.get_running_loop()
         deadline = loop.time() + quick_timeout
         while True:
             try:
                 message = json.loads(await asyncio.wait_for(ws.recv(), timeout=max(0.05, deadline - loop.time())))
             except asyncio.TimeoutError:
-                if not stopped and not seen_quick:
-                    # Force the transcript relay to flush a pending utterance.
-                    await ws.send(json.dumps({"type": "stop"}))
-                    stopped = True
-                    output("No quick result yet; requested audio stop to flush pending speech.")
-                    deadline = loop.time() + 30
-                    continue
                 output("Timed out waiting for a completed result.")
                 return False
             kind = message.get("type")
             if kind == "utterance":
                 output(f"TRANSCRIPT: {message.get('text', '')}")
             elif kind == "claim_detected":
+                seen_claim = True
                 output(f"CLAIM DETECTED: {message.get('claim', {}).get('claim', '')}")
             elif kind == "quick_result":
                 seen_quick = True
@@ -113,15 +110,17 @@ async def run_audio(audio: bytes, url: str, *, output=print, chunk_delay=0.1,
                 _print_result(kind, result, output)
                 success = seen_quick and result.get("research_status") == "complete"
                 break
+            elif kind == "warning":
+                output(f"Audio warning: {message.get('message', 'Unknown warning')}")
             elif kind == "error":
                 output(f"Backend reported an error: {message.get('message', 'Unknown error')}")
-                return False
+                if not seen_claim:
+                    return False
+                output("A claim was already accepted; waiting for its fact-check result.")
             elif kind == "done":
                 output("Session ended before a complete fact-check result.")
                 return False
 
-        if not stopped:
-            await ws.send(json.dumps({"type": "stop"}))
         output("LIVE SMOKE TEST PASSED" if success else "LIVE SMOKE TEST INCOMPLETE — inspect the status above.")
         return success
 
