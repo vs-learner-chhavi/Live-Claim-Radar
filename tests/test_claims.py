@@ -1,5 +1,8 @@
 """Offline tests of the Member 4 intelligence pipeline. No keys or internet."""
 import unittest
+from unittest.mock import patch
+
+from backend.claim_nlp import get_nlp, get_embedder
 
 from backend.claim_extractor import ClaimExtractor, extract_claims, categorize_claim
 from backend.verdict_engine import FactCheckPipeline, assess_verdict
@@ -214,6 +217,118 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             return {}
         events = await collect(FactCheckPipeline(quick), "GDP increased by 5%.")
         self.assertEqual(events[-1]["result"]["research_status"], "not_available")
+
+
+class FallbackTests(unittest.TestCase):
+    def test_model_free_fallback(self):
+        extractor = ClaimExtractor(use_nlp=False, use_semantic=False)
+        self.assertEqual(len(extractor.extract("GDP increased by 5%.")), 1)
+        self.assertEqual(extractor.extract("GDP increased by 5%!"), [])
+
+    def test_missing_spacy_does_not_break_extraction(self):
+        with patch("backend.claim_extractor.get_nlp", return_value=None):
+            self.assertEqual(len(ClaimExtractor().extract("Earth is round.")), 1)
+
+
+class LocalNLPTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if get_nlp() is None:
+            raise unittest.SkipTest("Install en_core_web_sm to run the local parser tests")
+
+    def test_mixed_conversational_utterance(self):
+        text = "India's GDP grew by 7%, inflation fell to 4%, and I think the government is doing a fantastic job."
+        claims = ClaimExtractor(use_semantic=False).extract(text, 14.0)
+        self.assertEqual([c["claim"] for c in claims],
+                         ["India's GDP grew by 7%.", "Inflation fell to 4%."])
+        self.assertTrue(all(c["timestamp"] == 14.0 and c["original_text"] == text for c in claims))
+
+    def test_coordinated_clause_split(self):
+        text = "The factory opened in 2010 and the station closed in 2020."
+        self.assertEqual(len(extract_claims(text)), 2)
+
+    def test_unlisted_factual_verb(self):
+        self.assertEqual(len(extract_claims("Birds migrate south in winter.")), 1)
+
+    def test_no_subject_fragment(self):
+        self.assertEqual(extract_claims("Increased by 7%."), [])
+
+    def test_questions_not_split_into_claims(self):
+        self.assertEqual(extract_claims("Did GDP rise and did inflation fall?"), [])
+
+    def test_conditional_is_not_split(self):
+        self.assertEqual(extract_claims("If the factory opens and the station closes."), [])
+
+    def test_context_preserved(self):
+        text = "In 2025, GDP grew by 7% and inflation fell to 4%."
+        claims = extract_claims(text)
+        self.assertEqual(len(claims), 1)
+        self.assertIn("2025", claims[0]["claim"])
+
+    def test_missing_embedding_model_keeps_distinct_claim(self):
+        extractor = ClaimExtractor()
+        with patch("backend.claim_extractor.get_embedder", return_value=None):
+            self.assertEqual(len(extractor.extract("GDP grew by 7%.")), 1)
+            self.assertEqual(len(extractor.extract("GDP increased by 7%.")), 1)
+
+
+class SemanticModelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if get_nlp() is None or get_embedder() is None:
+            raise unittest.SkipTest("Download the local parser and embedding model to run semantic tests")
+
+    def test_real_model_growth_paraphrase(self):
+        extractor = ClaimExtractor()
+        self.assertEqual(len(extractor.extract("India's GDP grew by 7%.")), 1)
+        self.assertEqual(extractor.extract("GDP in India increased by 7%."), [])
+
+    def test_real_model_population_paraphrase(self):
+        extractor = ClaimExtractor()
+        self.assertEqual(len(extractor.extract("India has a population of 1.4 billion.")), 1)
+        self.assertEqual(extractor.extract("Approximately 1.4 billion people live in India."), [])
+
+    def test_real_model_distinct_claims_not_dropped(self):
+        examples = [
+            ("GDP rose by 7%.", "GDP fell by 7%."),
+            ("GDP rose by 7%.", "GDP rose to 7%."),
+            ("GDP rose by 7%.", "GDP rose by 8%."),
+            ("GDP increased by 7%.", "GDP did not increase by 7%."),
+            ("India's GDP increased by 7%.", "China's GDP increased by 7%."),
+            ("India's GDP increased by 7%.", "India's inflation increased by 7%."),
+            ("GDP increased in 2024.", "GDP increased in 2025."),
+            ("Asha defeated Mina.", "Mina defeated Asha."),
+            ("Asha defeated Mina.", "Asha was defeated by Mina."),
+            ("The box is inside the house.", "The box is outside the house."),
+            ("The red car costs 5 dollars.", "The blue car costs 5 dollars."),
+        ]
+        for a, b in examples:
+            with self.subTest(a=a, b=b):
+                ex = ClaimExtractor()
+                self.assertEqual(len(ex.extract(a)), 1)
+                self.assertEqual(len(ex.extract(b)), 1)
+
+    def test_reset_semantic_history(self):
+        ex = ClaimExtractor()
+        ex.extract("GDP rose by 7%.")
+        self.assertEqual(ex.extract("GDP grew by 7%."), [])
+        ex.reset()
+        self.assertEqual(len(ex.extract("GDP grew by 7%.")), 1)
+
+    def test_semantic_models_used_by_pipeline(self):
+        async def run_pipeline():
+            calls = []
+            async def quick(claim):
+                calls.append(claim)
+                return cited_answer("supported")
+            pipeline = FactCheckPipeline(quick)
+            await collect(pipeline, "India's GDP grew by 7%.")
+            events = await collect(pipeline, "GDP in India increased by 7%.")
+            return calls, events
+        import asyncio
+        calls, events = asyncio.run(run_pipeline())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(events, [])
 
 
 if __name__ == "__main__":

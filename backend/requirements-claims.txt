@@ -1,0 +1,4 @@
+# Member 4. Install in the same Python environment that runs the backend.
+# Tested on Python 3.12; models are downloaded once with backend.claim_nlp.
+spacy==3.8.21
+fastembed==0.10.0

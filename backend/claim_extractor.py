@@ -12,8 +12,17 @@ estimate of each sentence's exact start time.
 from __future__ import annotations
 
 import hashlib
+import logging
+from dataclasses import dataclass
 import re
 import unicodedata
+
+try:
+    from .claim_nlp import cosine, get_embedder, get_nlp, has_statement_grammar, independent_clauses, named_entities
+except ImportError:  # backend/ is the working directory
+    from claim_nlp import cosine, get_embedder, get_nlp, has_statement_grammar, independent_clauses, named_entities
+
+log = logging.getLogger(__name__)
 
 # A heuristic, not an ML classifier. Keep factual statements even when
 # prefaced with "I think"; only discard an actual subjective statement.
@@ -120,7 +129,7 @@ def categorize_claim(text: str) -> str:
     return "numerical" if _NUMBER.search(text) else "general"
 
 
-def _fact_candidate(sentence: str) -> str | None:
+def _fact_candidate(sentence: str, nlp=None) -> str | None:
     sentence = sentence.strip()
     if not sentence or _FILLER.fullmatch(sentence) or sentence.endswith("?"):
         return None
@@ -134,10 +143,11 @@ def _fact_candidate(sentence: str) -> str | None:
     # A superlative with a measurable basis can be fact-checkable.
     if _SUBJECTIVE.search(cleaned) and not _NUMBER.search(cleaned):
         return None
-    if not (_FACT_VERB.search(cleaned) or _NUMBER.search(cleaned)):
-        return None
-    # Incomplete number-only fragments are not claims.
-    if not _FACT_VERB.search(cleaned):
+    if nlp is not None:
+        if not has_statement_grammar(nlp(cleaned)):
+            return None
+    elif not _FACT_VERB.search(cleaned):
+        # Fallback when the optional dependency or model is missing.
         return None
     return cleaned
 
@@ -160,38 +170,189 @@ def _similar(a: str, b: str) -> bool:
     return tokens(a) == tokens(b)
 
 
-class ClaimExtractor:
-    """Instantiate once per live audio session to avoid repeated API calls."""
+# The embedding score is only a final check. These signatures guard against
+# semantically close but factually different statements (e.g. rising vs falling).
+_PREDICATES = {
+    "grow": "increase", "rise": "increase", "increase": "increase", "climb": "increase",
+    "surge": "increase", "expand": "increase",
+    "fall": "decrease", "decrease": "decrease", "decline": "decrease", "drop": "decrease",
+    "shrink": "decrease", "reduce": "decrease",
+    "launch": "launch", "introduce": "launch",
+}
+# Conservative, limited aliases; not a general entailment system.
+_NOUN_ALIASES = {"person": "population", "people": "population", "resident": "population",
+                 "inhabitant": "population", "population": "population"}
+_QUANTITY = re.compile(
+    r"(?<!\w)[+-]?\d+(?:\.\d+)*(?:\s*(?:%|million\b|billion\b|trillion\b|"
+    r"crore\b|lakh\b|thousand\b|inr\b|usd\b|dollars?\b|"
+    r"years?\b|months?\b|days?\b|hours?\b|kg\b|km\b|degrees?\b))?"
+)
+_GUARD = re.compile(
+    r"\b(?:no|not|never|none|without|neither|nor|only|all|every|some|most|least|"
+    r"more|less|fewer|above|below|over|under|higher|lower|before|after|first|last|"
+    r"highest|lowest|today|yesterday|tomorrow|currently|this|next|previous|"
+    r"annual|monthly|weekly|daily|per|each|between|until|since|than|exactly|inside|outside|against|except)\b"
+)
+_QUANTITY_WORDS = {"%", "million", "billion", "trillion", "crore", "lakh", "thousand",
+                   "inr", "usd", "dollar", "percent", "percentage", "rupee"}
+# Approximation by itself is not a separate entity or topic.
 
-    def __init__(self) -> None:
-        self._seen: list[str] = []
+
+@dataclass(frozen=True)
+class SemanticSignature:
+    quantities: tuple[str, ...]
+    guard_words: tuple[str, ...]
+    entities: tuple[str, ...]
+    topics: tuple[str, ...]
+    predicate: str
+    tense: str
+    passive: bool
+    quantity_relation: tuple[str, ...]
+    modifiers: tuple[str, ...]
+
+
+def _signature(text: str, doc) -> SemanticSignature:
+    normalized = normalize_claim(text)
+    metric_words = {"gdp", "cpi", "gni", "ppi"}
+    entities = tuple(name for name in named_entities(doc) if name not in metric_words)
+    entity_words = {word for name in entities for word in name.split()}
+    quantity = tuple(re.sub(r"\s+", "", m.group()) for m in _QUANTITY.finditer(normalized))
+    root = next((t for t in doc if t.dep_ == "ROOT"), None)
+    lemma = root.lemma_.casefold() if root is not None else ""
+    predicate = _PREDICATES.get(lemma, lemma)
+    topics = tuple(sorted({
+        _NOUN_ALIASES.get(t.lemma_.casefold(), t.lemma_.casefold())
+        for t in doc if t.pos_ in {"NOUN", "PROPN"} and
+        t.lemma_.casefold() not in entity_words | _QUANTITY_WORDS
+    }))
+    if "population" in topics and lemma in {"be", "have", "live", "reside"}:
+        predicate = "population"
+    # Amount of change vs final level must remain distinct. Implicit amount of
+    # change ("rose 7%") and explicit "rose by 7%" are equivalent.
+    relation = tuple(re.findall(r"\b(from|to|by|at)\s+(?=[+-]?\d)", normalized))
+    if not relation and quantity and predicate in {"increase", "decrease"}:
+        relation = ("by",)
+    if root is None:
+        tense = ""
+    elif root.tag_ in {"VBD", "VBN"} or any(t.tag_ == "VBD" for t in root.children if t.dep_ in {"aux", "auxpass"}):
+        tense = "past"
+    else:
+        tense = "present"
+    return SemanticSignature(
+        quantity, tuple(sorted(_GUARD.findall(normalized))), entities,
+        topics, predicate, tense,
+        any(t.dep_ in {"nsubjpass", "auxpass"} for t in doc), relation,
+        tuple(sorted(t.lemma_.casefold() for t in doc if t.pos_ == "ADJ")),
+    )
+
+
+def _guarded_match(a: SemanticSignature, b: SemanticSignature) -> bool:
+    return bool(a.predicate and (a.entities or a.topics)) and a == b
+
+
+def _local_clauses(sentence: str, nlp) -> list[str]:
+    if nlp is None:
+        return [sentence]
+    if sentence.endswith("?") or _SPECULATION.search(sentence) or re.match(
+        r"^(?:in|during|last|this|according to|because|when|after|before|since)\b", sentence, re.I
+    ):
+        return [sentence]
+    # In speech, a comma can be the only boundary between two independent
+    # clauses. Only use it when every chunk is a full statement in its own right.
+    if not re.search(r'["“”]|\b(?:said|claims?|told|reported|according to|not that|unless|although|while)\b', sentence, re.I):
+        pieces = [re.sub(r"^(?:and|but)\s+", "", x.strip(), flags=re.I)
+                  for x in re.split(r"[,;]\s+", sentence)]
+        if len(pieces) > 1 and all(
+            piece and not re.match(r"^(?:which|who|that|because|if|when|as|so)\b", piece, re.I)
+            and not piece.endswith("?") and has_statement_grammar(nlp(piece))
+            for piece in pieces
+        ):
+            return [piece[0].upper() + piece[1:].rstrip(" .!?") + "." for piece in pieces]
+    return independent_clauses(nlp(sentence))
+
+
+@dataclass
+class _Seen:
+    text: str
+    signature: SemanticSignature | None
+    vector: object = None
+
+
+class ClaimExtractor:
+    """One instance per audio session; NLP/embedding models are shared locally.
+
+    Default automatically uses installed models. Missing models retain the
+    dependency-free fallback. Disabling them is useful for deterministic tests.
+    """
+
+    def __init__(self, *, use_nlp: bool = True, use_semantic: bool = True,
+                 similarity_threshold: float = 0.83, max_history: int = 500) -> None:
+        if not 0.0 <= similarity_threshold <= 1.0:
+            raise ValueError("similarity_threshold must be between 0 and 1")
+        if max_history < 1:
+            raise ValueError("max_history must be positive")
+        self._seen: list[_Seen] = []
+        self._use_nlp = use_nlp
+        self._use_semantic = use_semantic
+        self.similarity_threshold = similarity_threshold
+        self.max_history = max_history
 
     def reset(self) -> None:
-        """Clear session-local duplicate history."""
         self._seen.clear()
+
+    def _is_duplicate(self, candidate: _Seen) -> bool:
+        if any(_similar(candidate.text, seen.text) for seen in self._seen):
+            return True
+        if not self._use_semantic or candidate.signature is None:
+            return False
+        possible = [seen for seen in self._seen if seen.signature is not None
+                    and _guarded_match(candidate.signature, seen.signature)]
+        if not possible:
+            return False
+        model = get_embedder()
+        if model is None:
+            return False
+        try:
+            # Batch new vectors and cache older ones. The normalized text preserves
+            # facts; only semantically eligible comparisons require inference.
+            missing = [item for item in [candidate, *possible] if item.vector is None]
+            for item, vector in zip(missing, model.embed([item.text for item in missing]), strict=True):
+                item.vector = vector
+            return any(cosine(candidate.vector, seen.vector) >= self.similarity_threshold
+                       for seen in possible)
+        except Exception as exc:
+            # Fail open: repeat a search rather than drop an uncertain claim.
+            log.warning("Semantic comparison failed (%s); using lexical deduplication.", type(exc).__name__)
+            return False
 
     def extract(
         self, text: str, timestamp: float | None = None, is_final: bool = True
     ) -> list[dict]:
         if not is_final or not isinstance(text, str):
             return []
+        nlp = get_nlp() if self._use_nlp else None
         claims = []
         for sentence in split_sentences(text):
-            candidate = _fact_candidate(sentence)
-            if candidate is None:
-                continue
-            normalized = normalize_claim(candidate)
-            if any(_similar(normalized, seen) for seen in self._seen):
-                continue
-            self._seen.append(normalized)
-            claims.append({
-                "claim_id": hashlib.sha256(normalized.encode()).hexdigest()[:16],
-                "claim": candidate,
-                "category": categorize_claim(candidate),
-                "timestamp": timestamp,
-                "search_query": f"Fact check: {candidate}",
-                "original_text": sentence,
-            })
+            for clause in _local_clauses(sentence, nlp):
+                candidate = _fact_candidate(clause, nlp)
+                if candidate is None:
+                    continue
+                normalized = normalize_claim(candidate)
+                signature = _signature(candidate, nlp(candidate)) if nlp is not None and self._use_semantic else None
+                item = _Seen(normalized, signature)
+                if self._is_duplicate(item):
+                    continue
+                self._seen.append(item)
+                if len(self._seen) > self.max_history:
+                    del self._seen[0]
+                claims.append({
+                    "claim_id": hashlib.sha256(normalized.encode()).hexdigest()[:16],
+                    "claim": candidate,
+                    "category": categorize_claim(candidate),
+                    "timestamp": timestamp,
+                    "search_query": f"Fact check: {candidate}",
+                    "original_text": sentence,
+                })
         return claims
 
 
