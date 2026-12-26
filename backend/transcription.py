@@ -44,7 +44,7 @@ DEEPGRAM_PARAMS = {
     "diarize_model": "v1",
 }
 ALLOWED_ORIGINS = os.getenv(
-    "ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000"
+    "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
 ).split(",")
 
 # Quick API timeout (35s) + Research timeout (180s) + breathing room.

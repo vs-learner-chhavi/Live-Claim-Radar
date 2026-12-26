@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import "./App.css";
 
-const API = "http://localhost:8000";
+const API = `http://${window.location.hostname}:8000`;
+const WS = API.replace(/^http/, "ws") + "/ws/transcribe";
 
 const STATUS = {
   checking: "Checking",
@@ -70,7 +71,11 @@ export default function App() {
   const [input, setInput] = useState("");
   const [online, setOnline] = useState(false);
   const [sharing, setSharing] = useState(false);
+  const [notice, setNotice] = useState("");
   const video = useRef(null);
+  const socket = useRef(null);
+  const recorder = useRef(null);
+  const liveIds = useRef(new Map()); // backend claim_id -> card id
   const seen = useRef(new Map());
   const timers = useRef([]);
   const modeRef = useRef(mode);
@@ -127,6 +132,109 @@ export default function App() {
     });
   }
 
+  // A card for a claim the backend is already checking, so no REST call here.
+  function addLiveClaim({ claim_id, claim }) {
+    const key = normalise(claim);
+    let id = seen.current.get(key);
+    if (!id) {
+      id = crypto.randomUUID();
+      seen.current.set(key, id);
+      setClaims((list) => [{ id, time: now(), claim, status: "checking", sources: [] }, ...list]);
+    }
+    liveIds.current.set(claim_id, id);
+    setSelectedId(id);
+  }
+
+  function applyResult(v, isResearch) {
+    const id = liveIds.current.get(v.claim_id);
+    if (!id) return;
+    const failed = v.research_status === "quick_check_failed";
+    const done = v.research_status === "complete";
+    setClaims((list) => list.map((c) => {
+      if (c.id !== id) return c;
+      const sources = getSources(c.sources, v.sources);
+      if (!isResearch) {
+        return {
+          ...c, sources,
+          status: failed ? "error" : toStatus(v.verdict),
+          answer: [v.explanation, v.summary].filter(Boolean).join("\n\n"),
+        };
+      }
+      return {
+        ...c, sources, researching: false,
+        ...(done && { status: toStatus(v.verdict) }),
+        researchText: done
+          ? v.summary || v.explanation
+          : ["Research could not settle this, so the earlier verdict stands.", v.research_summary].filter(Boolean).join("\n\n"),
+      };
+    }));
+  }
+
+  // Streams the tab's audio to the backend and listens for transcript and claim events.
+  function startListening(stream) {
+    const tracks = stream.getAudioTracks();
+    if (!tracks.length) {
+      setNotice("No tab audio. Share again, pick a browser tab and turn on \u201cShare tab audio\u201d.");
+      return false;
+    }
+    setNotice("");
+    const ws = new WebSocket(WS);
+    socket.current = ws;
+    let finished = false;
+
+    ws.onmessage = ({ data }) => {
+      const m = JSON.parse(data);
+      if (m.type === "ready") {
+        const rec = new MediaRecorder(new MediaStream(tracks));
+        recorder.current = rec;
+        rec.ondataavailable = (e) => e.data.size && ws.readyState === WebSocket.OPEN && ws.send(e.data);
+        // The last audio chunk arrives before onstop, so "stop" is sent after it.
+        rec.onstop = () => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));
+        rec.start(250);
+      } else if (m.type === "utterance") addTranscript(m.text);
+      else if (m.type === "claim_detected") addLiveClaim(m.claim);
+      else if (m.type === "quick_result") applyResult(m.result, false);
+      else if (m.type === "research_started") {
+        const id = liveIds.current.get(m.claim_id);
+        if (id) update(id, { researching: true });
+      } else if (m.type === "research_result") applyResult(m.result, true);
+      else if (m.type === "error" || m.type === "warning") setNotice(m.message);
+      else if (m.type === "done") finished = true;
+    };
+
+    ws.onclose = () => {
+      if (socket.current === ws) {
+        socket.current = null;
+        stopCapture();
+        if (!finished) setNotice((n) => n || "Lost the live connection to the backend. Check its terminal.");
+      }
+      const ids = new Set(liveIds.current.values());
+      setClaims((list) => list.map((c) => {
+        if (!ids.has(c.id)) return c;
+        if (c.status === "checking") return { ...c, status: "error", answer: "The connection closed before a result arrived." };
+        return c.researching ? { ...c, researching: false } : c;
+      }));
+    };
+    return true;
+  }
+
+  // Stops the audio but leaves the socket open so pending fact-checks can arrive.
+  function stopCapture() {
+    if (recorder.current && recorder.current.state !== "inactive") recorder.current.stop();
+    else if (!recorder.current) socket.current?.close();
+    recorder.current = null;
+    video.current?.srcObject?.getTracks().forEach((t) => t.stop());
+    if (video.current) video.current.srcObject = null;
+    setSharing(false);
+    setMode("off");
+  }
+
+  function closeSocket() {
+    const ws = socket.current;
+    socket.current = null;
+    ws?.close();
+  }
+
   async function research(c) {
     update(c.id, { researching: true, researchText: "" });
     try {
@@ -151,6 +259,10 @@ export default function App() {
     if (!window.confirm("Clear the transcript and all claims?")) return;
     timers.current.forEach(clearTimeout);
     timers.current = [];
+    closeSocket();
+    stopCapture();
+    liveIds.current.clear();
+    setNotice("");
     seen.current.clear();
     setTranscript([]);
     setClaims([]);
@@ -189,26 +301,39 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // Shows the chosen browser tab inside the TV. Teammates can read its audio from window.claimRadar.stream.
+  // Shows the chosen browser tab inside the TV and sends its audio to the backend.
   async function showBroadcast() {
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      closeSocket();
+      stopCapture();
       video.current.srcObject = stream;
       window.claimRadar.stream = stream;
+      stream.getVideoTracks()[0].onended = stopCapture;
       setSharing(true);
-      setMode("live");
-      stream.getVideoTracks()[0].onended = () => { setSharing(false); setMode("off"); };
+      setMode(startListening(stream) ? "live" : "off");
     } catch {
-      setSharing(false);
+      setNotice("Screen sharing was cancelled or blocked.");
     }
   }
 
-  function stop() {
-    video.current.srcObject?.getTracks().forEach((t) => t.stop());
-    video.current.srcObject = null;
-    setSharing(false);
-    setMode("off");
+  function toggle() {
+    if (mode === "off") return showBroadcast();
+    const rec = recorder.current;
+    if (mode === "live") {
+      if (rec?.state === "recording") rec.pause();
+      setMode("paused");
+    } else {
+      if (rec?.state === "paused") rec.resume();
+      setMode("live");
+    }
   }
+
+  // Release the microphone stream and socket if the page component goes away.
+  useEffect(() => () => {
+    socket.current?.close();
+    recorder.current?.stream.getTracks().forEach((t) => t.stop());
+  }, []);
 
   function submit(e) {
     e.preventDefault();
@@ -232,6 +357,7 @@ export default function App() {
         <h1>Claim Radar</h1>
         <span className={online ? "server up" : "server"}>{online ? "Backend connected" : "Backend not connected"}</span>
       </header>
+      {notice && <p role="alert">{notice}</p>}
 
       <div className="top">
         <div className="tv">
@@ -249,8 +375,8 @@ export default function App() {
           </div>
           <div className="knobs">
             <button onClick={showBroadcast}>Show broadcast</button>
-            <button onClick={() => setMode(mode === "live" ? "paused" : "live")}>{{ off: "Start", live: "Pause", paused: "Resume" }[mode]}</button>
-            <button disabled={mode === "off" && !sharing} onClick={stop}>Stop</button>
+            <button onClick={toggle}>{{ off: "Start", live: "Pause", paused: "Resume" }[mode]}</button>
+            <button disabled={mode === "off" && !sharing} onClick={stopCapture}>Stop</button>
             <button onClick={playDemo}>Play demo</button>
             <button disabled={!claims.length} onClick={exportReport}>Export</button>
             <button onClick={clearSession}>Clear</button>
