@@ -1,0 +1,6 @@
+# Member 4 integration tests; no API credentials needed for the test suite.
+-r requirements-claims.txt
+fastapi
+websockets>=14
+uvicorn[standard]
+httpx

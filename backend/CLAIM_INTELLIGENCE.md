@@ -38,7 +38,7 @@ Do not commit the model files or your virtual environment.
 At runtime, both models are loaded locally and reused across sessions; if
 unavailable the extractor falls back rather than crashing. Run
 `python -m backend.claim_nlp` to verify both models are ready. Run the unit
-tests after installing both models to exercise all 59 tests. Without models,
+tests after installing both models to exercise all 59 core tests. Without models,
 the original rules still work and the model-specific test classes are skipped.
 If installing models while the server is already running, restart it.
 
@@ -122,3 +122,48 @@ complex conditional speech, and paraphrases with different entities or units.
 The threshold is a starting heuristic checked on fixture cases, not calibrated
 on a large labeled dataset. Both MiniLM and spaCy medium configurations pass the test suite in our Linux test environment; the Intel Mac installation needs local verification. The tests use real local NLP models but simulated
 You.com responses; a live audio-to-API integration test is still needed.
+
+## Transcription integration (Member 1)
+
+The transcription module on main exposes `on_utterance(utterance, send)`.
+The bridge in `claim_integration.py` installs a handler without editing the
+teammate's transcription file. It uses one pipeline per WebSocket Session
+and passes only finalized `utterance` messages (not interim or final segments).
+It maps the transcript's numeric `start` to the agreed claim `timestamp` in
+seconds, preserves the original ISO timestamp as `timestamp_iso`, and includes
+`speaker` and `end_timestamp` in claim/results. CPU-bound extraction runs in
+a worker thread and each session's duplicate history is protected by a lock.
+
+When Member 2's API functions are ready, the server can attach the bridge:
+
+```python
+from backend import transcription
+from backend.claim_integration import install_transcription_hook, warmup_claim_models
+from backend.fact_checker import check_claim, deep_research
+
+# Use the SAME transcription module whose router your app mounts.
+install_transcription_hook(transcription, check_claim, deep_research)
+app.include_router(transcription.router)
+# Optionally call warmup_claim_models() during startup to avoid a first-claim delay.
+```
+
+If running uvicorn from backend/, import `transcription`, `claim_integration`,
+and `fact_checker` as top-level modules consistently. Do not mount a second
+transcription router or set a second callback. These example function names
+are the agreed contract, not verified actual exports from fact_checker.py.
+
+Install integration test dependencies and run all tests:
+
+```bash
+python -m pip install -r backend/requirements-integration.txt
+python -m unittest discover -s tests -v
+```
+
+The six new integration tests exercise Member 1's actual Session and FastAPI
+`/ws/transcribe` route using synthetic Deepgram messages, simulated You.com
+responses, and a fake upstream WebSocket. They require no keys. A real
+microphone/Deepgram/You.com/browser test still needs the completed server,
+frontend, and configured keys. The current transcript relay waits up to 30
+seconds for background fact-checks after the audio stops; a slower research
+response might not reach a closed browser connection, so check that behavior
+with the actual API before the demo.

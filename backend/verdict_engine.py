@@ -21,7 +21,9 @@ unit tests; the server owns API calls, transport, and per-session concurrency.
 """
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from urllib.parse import urlsplit, urlunsplit
 
@@ -360,16 +362,24 @@ class FactCheckPipeline:
                  deep_research: Callable[[str], Awaitable[dict]] | None = None,
                  *, max_research_calls: int = 5):
         self.extractor = ClaimExtractor()
+        # The transcript relay can schedule several utterances concurrently.
+        # NLP inference is CPU-bound; serialize access to this session's history
+        # and move it off the audio/WebSocket event loop.
+        self._extract_lock = threading.Lock()
         self.check_claim = check_claim
         self.deep_research = deep_research
         self.max_research_calls = max(0, max_research_calls)
         self.research_calls = 0
 
+    def _extract(self, text, timestamp, is_final):
+        with self._extract_lock:
+            return self.extractor.extract(text, timestamp, is_final)
+
     async def process(
         self, text: str, timestamp: float | None = None, is_final: bool = True
     ) -> AsyncIterator[dict]:
         pending = []
-        claims = self.extractor.extract(text, timestamp, is_final)
+        claims = await asyncio.to_thread(self._extract, text, timestamp, is_final)
         for claim in claims:
             yield {"type": "claim_detected", "claim": claim}
         for claim in claims:
