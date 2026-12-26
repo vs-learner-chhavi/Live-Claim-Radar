@@ -36,14 +36,14 @@ function getSources(...lists) {
   const seen = new Map();
   for (const s of lists.flatMap((l) => (Array.isArray(l) ? l : []))) {
     if (!s?.url || !/^https?:\/\//.test(s.url)) continue;
-    const snippet = [s.snippet, s.snippets?.[0], s.highlights?.[0], s.contents?.highlights?.[0], s.description]
+    const snippet = [s.excerpt, s.snippet, s.snippets?.[0], s.highlights?.[0], s.contents?.highlights?.[0], s.description]
       .find((x) => typeof x === "string" && x) ?? "";
     const old = seen.get(s.url);
     seen.set(s.url, {
       url: s.url,
       title: old?.title || s.title || s.url,
       snippet: old?.snippet || snippet,
-      date: old?.date || s.page_age || "",
+      date: String(old?.date || s.date || s.page_age || ""),
     });
   }
   return [...seen.values()];
@@ -86,13 +86,14 @@ export default function App() {
     update(id, { status: "checking", answer: "" });
     try {
       const data = await post("/api/check", text);
-      const answer = typeof data.answer?.answer === "string" ? data.answer.answer : "";
-      const sources = getSources(data.answer?.citations, data.answer?.results, data.search?.results?.web);
-      const failure = data.answer?.error || data.search?.error;
-      if (!answer && !sources.length && failure) throw new Error(failure);
+      const v = data.verdict_result;
+      if (!v) throw new Error("The server reply had no verdict.");
+      const sources = getSources(v.sources);
+      const failed = Object.values(data.errors ?? {}).some(Boolean);
+      if (failed && !v.summary && !sources.length) throw new Error("The search failed. Check the backend terminal.");
       update(id, {
-        status: answer ? toStatus(data.status ?? data.verdict) : "unverified",
-        answer: answer || "No answer returned.",
+        status: toStatus(v.verdict),
+        answer: [v.explanation, v.summary].filter(Boolean).join("\n\n"),
         sources,
       });
     } catch (err) {
@@ -130,11 +131,16 @@ export default function App() {
     update(c.id, { researching: true, researchText: "" });
     try {
       const data = await post("/api/research", c.claim);
-      const content = data.output?.content;
+      const v = data.verdict_result;
+      if (!v) throw new Error("The server reply had no verdict.");
+      const done = v.research_status === "complete";
       update(c.id, {
         researching: false,
-        researchText: typeof content === "string" ? content : "No research text returned.",
-        sources: getSources(c.sources, data.output?.sources),
+        ...(done && { status: toStatus(v.verdict) }),
+        researchText: done
+          ? v.summary || v.explanation
+          : ["Research could not settle this, so the earlier verdict stands.", v.research_summary].filter(Boolean).join("\n\n"),
+        sources: getSources(c.sources, v.sources),
       });
     } catch (err) {
       update(c.id, { researching: false, researchText: `Research failed: ${err.message}` });
