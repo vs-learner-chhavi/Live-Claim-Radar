@@ -13,15 +13,15 @@ async def answer_claim(claim: str):
     Generate a quick cited answer for a factual claim.
     """
 
-    query = (
-        f"Fact-check this claim: {claim}. "
-        "Is it supported, contradicted, partially supported, "
-        "or unsupported by reliable evidence? "
-        "Explain the relevant context and cite sources."
+    # Keep the agreed verdict instruction intact: do not silently truncate the claim.
+    instruction = (
+        "Fact-check. Start with Verdict: Supported, Partially Supported, Unsupported, "
+        "Conflicting Evidence, or Insufficient Evidence. Unsupported means contradicted. "
+        "Explain and cite sources. Claim: "
     )
-
-    # You.com Answer API allows a maximum of 400 characters.
-    query = query[:400]
+    query = instruction + claim
+    if len(query) > 400:
+        raise ValueError("Claim is too long for the 400-character Answer query; use Search/Research.")
 
     payload = {
         "query": query,
@@ -41,12 +41,5 @@ async def answer_claim(claim: str):
         response.raise_for_status()
 
         data = response.json()
-
-        print("\n========== ANSWER API RAW RESPONSE ==========")
-        print(data)
-        print("=============================================\n")
-
-        print("Available response keys:", data.keys())
-        print("Citations:", data.get("citations"))
 
         return data

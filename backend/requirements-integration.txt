@@ -1,0 +1,4 @@
+# Combined backend and integration tests.
+-r requirements-claims.txt
+-r requirements.txt
+websockets>=14

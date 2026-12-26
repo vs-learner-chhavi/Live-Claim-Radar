@@ -34,8 +34,11 @@ async def research_claim(
         f"Investigate this factual claim: {claim}. "
         "Find multiple reliable sources. Compare supporting "
         "and contradicting evidence. Examine dates, definitions "
-        "and original data. Explain disagreements between sources "
-        "and provide a carefully qualified conclusion."
+        "and original data. Begin the conclusion with exactly one: "
+        "Verdict: Supported, Partially Supported, Unsupported, "
+        "Conflicting Evidence, or Insufficient Evidence. "
+        "Unsupported means affirmatively contradicted. Explain disagreements "
+        "and cite reliable sources for the conclusion."
     )
 
     payload = {
