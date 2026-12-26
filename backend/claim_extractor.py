@@ -66,7 +66,7 @@ _FRAGMENT_END = re.compile(
     r"from|that|which|is|are|was|were|has|have|at)\s*[.!?]*$", re.I
 )
 _SPECULATION = re.compile(
-    r"^(?:if|suppose|imagine|what if)\b|\b(?:might|may|could|"
+    r"^(?:if|suppose|imagine|what if)\b|\b(?:might|(?-i:may)|could|"
     r"will probably|will likely|i predict|i expect|i hope)\b", re.I,
 )
 _CATEGORIES = (
@@ -134,7 +134,9 @@ def _fact_candidate(sentence: str, nlp=None) -> str | None:
     if not sentence or _FILLER.fullmatch(sentence) or sentence.endswith("?"):
         return None
     cleaned = _OPINION_PREFIX.sub("", sentence).strip(" ,")
-    if not cleaned or _QUESTION.match(cleaned) or _SPECULATION.search(cleaned):
+    # "When we came to power, ..." is a statement if it ends like one.
+    question = _QUESTION.match(cleaned) and not cleaned.endswith((".", "!"))
+    if not cleaned or question or _SPECULATION.search(cleaned):
         return None
     if _FILLER.fullmatch(cleaned) or _FRAGMENT_END.search(cleaned):
         return None

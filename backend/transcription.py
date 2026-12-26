@@ -136,7 +136,9 @@ class Session:
                     await self.flush()
                 self.pending.append(segment)
             await self.send(segment)
-        if message.get("speech_final"):
+        # A short pause can fall mid-sentence, so wait for the sentence to end.
+        # UtteranceEnd (above) still flushes speech that trails off.
+        if message.get("speech_final") and self.pending and self.pending[-1]["text"].endswith((".", "?", "!")):
             await self.flush()
 
 
