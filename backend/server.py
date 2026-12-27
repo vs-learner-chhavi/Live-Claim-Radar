@@ -1,4 +1,4 @@
-
+import os
 import asyncio
 import hashlib
 from contextlib import asynccontextmanager
@@ -40,10 +40,9 @@ app.include_router(transcription.router)
 # Frontend development server.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173"
-    ],
+    allow_origins=os.getenv(
+    "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+).split(","),
     allow_credentials=True,
     allow_methods=["GET", "POST"],
     allow_headers=["*"]
