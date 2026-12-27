@@ -6,6 +6,12 @@ Real-time AI-powered claim detection and evidence verification, built by **Team 
 
 Live Claim Radar listens to a speech or debate and shows evidence on screen a few seconds later. Deepgram turns the audio into text, and the You.com APIs check the factual claims.
 
+## Live Demo
+
+**[Try Live Claim Radar](https://live-claim-radar.vercel.app)**
+
+Open it in Chrome or Edge. Wait unitl the backend is connected, the first load may take about a minute while the backend wakes up.
+
 ## The problem
 
 News broadcasts, debates, podcasts and online videos deliver claims faster than anyone can check them. Finding reliable sources takes several searches, and numbers are often quoted without dates or context. Live Claim Radar narrows the gap between hearing a claim and seeing the evidence.
