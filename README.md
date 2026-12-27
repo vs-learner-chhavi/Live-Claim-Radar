@@ -24,19 +24,20 @@ News broadcasts, debates, podcasts and online videos deliver claims faster than 
 
 ```mermaid
 flowchart TD
-    A[Shared browser tab audio] -->|WebSocket| B[FastAPI backend]
-    B --> C[Deepgram speech-to-text]
-    C --> D[Live transcript on dashboard]
-    C --> E{New factual claim?}
-    E -->|No| F[Skip]
-    E -->|Yes| G[You.com Search + Answer]
-    T[Typed claim] --> G
-    G --> H[Verdict and sources on dashboard]
-    H --> I{Needs deeper research?}
-    I -->|No| J[Done]
-    I -->|Yes| K[You.com Research]
-    K --> L[Updated claim card]
+    A["Shared browser tab audio"] -->|WebSocket| B["FastAPI backend"]
+    B --> C["Deepgram speech-to-text"]
+    C --> D["Live transcript on dashboard"]
+    C --> E{"New factual claim?"}
+    E -->|No| F["Skip"]
+    E -->|Yes| G["You.com Search and Answer"]
+    T["Typed claim"] --> G
+    G --> H["Verdict and sources on dashboard"]
+    H --> I{"Needs deeper research?"}
+    I -->|No| J["Done"]
+    I -->|Yes| K["You.com Research"]
+    K --> L["Updated claim card"]
 ```
+
 
 Live sessions start research automatically, up to 5 times per session. For typed claims, or on any card, click **Investigate deeper**.
 
